@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VocabLab — 4-Step Vocabulary Trainer</title>
+  <link rel="stylesheet" href="project.css" />
+  <!-- PDF.js for reading uploaded PDF files directly in the browser -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar: Account, File Library, Daily Queue & Enrichment -->
+    <aside class="sidebar">
+      <div class="brand">
+        <h1>VocabLab</h1>
+        <p>4-Step PDF Vocabulary Trainer</p>
+      </div>
+
+      <section class="panel auth-panel">
+        <h2>Account &amp; Cloud Sync</h2>
+        <button id="googleSignInBtn" class="btn google-btn full-width" type="button">
+          <span class="google-g">G</span>
+          <span>Sign in with Google</span>
+        </button>
+
+        <div id="userProfile" class="user-profile hidden">
+          <div class="user-info">
+            <span id="userName" class="user-name"></span>
+            <span id="userEmail" class="user-email"></span>
+          </div>
+          <button id="signOutBtn" class="btn btn-ghost btn-sm" type="button">Sign Out</button>
+        </div>
+
+        <div id="authStatus" class="status-text"></div>
+      </section>
+
+      <section class="panel">
+        <h2>1. Upload Word Lists</h2>
+        <div id="uploadBox" class="upload-box" role="button" tabindex="0">
+          <span class="upload-icon">+</span>
+          <span>Click or drop PDF / TXT file(s)</span>
+          <small>Detects 2-column PDFs with "Words" on the left and "Meanings" on the right</small>
+        </div>
+        <input
+          type="file"
+          id="pdfUpload"
+          accept=".pdf,.txt,application/pdf,text/plain"
+          multiple
+          style="display: none;"
+        />
+        <div id="uploadStatus" class="status-text"></div>
+        <button id="loadDemoBtn" class="btn btn-secondary full-width" type="button">
+          Load Sample SAT File
+        </button>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>2. Select Files to Study</h2>
+          <span id="selectedCount" class="badge">0 today</span>
+        </div>
+        <div id="fileList" class="file-list">
+          <p class="muted-text">No files uploaded yet.</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>3. Daily Goal &amp; Progress</h2>
+          <button id="shuffleQueueBtn" class="btn-link" type="button" title="Reshuffle Steps 2, 3, and 4 independently">
+            Mix Order
+          </button>
+        </div>
+
+        <div class="daily-row">
+          <label for="dailyLimitInput" class="small-note muted-text">Daily new words:</label>
+          <input
+            type="number"
+            id="dailyLimitInput"
+            min="1"
+            max="250"
+            value="15"
+          />
+          <button id="applyDailyLimitBtn" class="btn btn-ghost" type="button">Set</button>
+        </div>
+
+        <div id="queueBreakdown" class="queue-breakdown">
+          0 new + 0 mistakes + 0 due
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-box">
+            <span class="stat-label">Step 3 Write</span>
+            <span id="writeStats" class="stat-value">0 / 0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Step 4 SAT</span>
+            <span id="satStats" class="stat-value">0 / 0</span>
+          </div>
+          <div class="stat-box stat-wide">
+            <span class="stat-label">Queued for Tomorrow (Mistakes + Hard)</span>
+            <span id="tomorrowCount" class="stat-value">0 words</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>4. Translation &amp; Context</h2>
+        <p class="muted-text small-note">
+          Uses Google Translate (Turkish) &amp; Free Dictionary automatically to fetch IPA, translations, and contextual examples. No API key required.
+        </p>
+        <button id="enrichBtn" class="btn btn-primary full-width" type="button">
+          Enrich Today's Words
+        </button>
+        <button id="enrichAllBtn" class="btn btn-ghost full-width" type="button">
+          Enrich All Words in Selected Files
+        </button>
+        <div id="enrichStatus" class="status-text"></div>
+      </section>
+    </aside>
+
+    <!-- Main Study Workspace -->
+    <main class="workspace">
+      <header class="stepper">
+        <button class="step-tab active" data-step="1" type="button">
+          <span class="step-num">1</span>
+          <span>Introduce</span>
+        </button>
+        <button class="step-tab" data-step="2" type="button">
+          <span class="step-num">2</span>
+          <span>Flashcards</span>
+        </button>
+        <button class="step-tab" data-step="3" type="button">
+          <span class="step-num">3</span>
+          <span>Write It</span>
+        </button>
+        <button class="step-tab" data-step="4" type="button">
+          <span class="step-num">4</span>
+          <span>SAT Context</span>
+        </button>
+      </header>
+
+      <div class="progress-bar-wrap">
+        <div class="progress-track">
+          <div id="progressBarFill" class="progress-fill"></div>
+        </div>
+        <span id="progressText" class="progress-label">0 / 0</span>
+      </div>
+
+      <section id="studyStage" class="study-stage">
+        <!-- Dynamic content rendered by project.js -->
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="project.js"></script>
+</body>
+</html>
