@@ -113,6 +113,18 @@
           <span>Click or drop PDF / TXT file(s)</span>
           <small>Detects 2-column PDFs with "Words" on the left and "Meanings" on the right</small>
         </div>
+        <p class="muted-text small-note" style="margin-top:8px;">
+          <strong>Format disclaimer:</strong> Only clean word-and-definition files are supported. Do not include extra columns, notes, headers/footers, or numbering (such as numbers before words).
+        </p>
+        <p class="muted-text small-note" style="margin-bottom:4px;">
+          You can use AI to put them in the correct order by giving it this prompt:
+        </p>
+        <code style="display:block;font-size:0.75rem;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px;margin-bottom:6px;user-select:all;word-break:break-word;">
+          Convert my vocabulary list into a plain two-column format with a Words column on the left (under the heading Words) and a Definitions column on the right (under the heading Definitions). Include ONLY the words and their definitions—remove any numbers before words, parts of speech, examples, extra notes, headers, or footers. Output plain text with no extra commentary.
+        </code>
+        <p class="muted-text small-note" style="margin-bottom:10px;">
+          (sorry for the inconvenience, still under development :P)
+        </p>
         <input
           type="file"
           id="pdfUpload"
