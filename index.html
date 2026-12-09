@@ -10,7 +10,7 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Sidebar: Account, File Library, Daily Queue, Translation & AI Setup -->
+    <!-- Sidebar: Account, Friends, File Library, Daily Queue, Translation & AI Setup -->
     <aside class="sidebar">
       <div class="brand">
         <h1>VocabLab</h1>
@@ -40,6 +40,45 @@
         </div>
 
         <div id="authStatus" class="status-text"></div>
+      </section>
+
+      <section id="friendsPanel" class="panel">
+        <div class="panel-header">
+          <h2>Friends &amp; Streaks</h2>
+          <span id="friendsCountBadge" class="badge">0</span>
+        </div>
+
+        <p id="friendsSignedOutNote" class="muted-text small-note">
+          Sign in with Google to get your friend code, add friends, see online status &amp; streaks, and send nudges.
+        </p>
+
+        <div id="friendsSignedInBody" class="hidden">
+          <div class="friend-code-box">
+            <div class="friend-code-meta">
+              <span class="small-note muted-text" style="margin:0;">Your Friend Code</span>
+              <strong id="myFriendCode" class="friend-code-value">------</strong>
+            </div>
+            <button id="copyFriendCodeBtn" class="btn btn-ghost btn-sm" type="button">Copy</button>
+          </div>
+
+          <form id="addFriendForm" class="add-friend-form">
+            <input
+              type="text"
+              id="friendCodeInput"
+              class="text-input"
+              placeholder="Enter friend code..."
+              maxlength="16"
+              autocomplete="off"
+            />
+            <button id="addFriendBtn" class="btn btn-secondary btn-sm" type="button">Add</button>
+          </form>
+
+          <div id="friendsList" class="friends-list">
+            <p class="muted-text small-note">No friends added yet.</p>
+          </div>
+
+          <div id="friendsStatus" class="status-text"></div>
+        </div>
       </section>
 
       <section class="panel">
@@ -188,6 +227,17 @@
 
     <!-- Main Study Workspace -->
     <main class="workspace">
+      <div id="nudgeBanner" class="nudge-banner hidden" role="status" aria-live="polite">
+        <div class="nudge-banner-content">
+          <span class="nudge-icon" aria-hidden="true">👋</span>
+          <span id="nudgeBannerText" class="nudge-banner-text"></span>
+        </div>
+        <div class="nudge-banner-actions">
+          <button id="nudgeStartBtn" class="btn btn-primary btn-sm" type="button">Start Today's Words</button>
+          <button id="dismissNudgeBtn" class="btn btn-ghost btn-sm" type="button">Dismiss</button>
+        </div>
+      </div>
+
       <header class="stepper" role="tablist" aria-label="Study steps">
         <button class="step-tab active" data-step="1" type="button" role="tab">
           <span class="step-num">1</span>
