@@ -52,6 +52,7 @@ if (window.pdfjsLib) {
 const STORAGE_KEY = "vocablab_files_v1";
 const SETTINGS_KEY = "vocablab_settings_v2";
 const SESSION_KEY = "vocablab_daily_session_v3";
+const STREAK_KEY = "vocablab_streak_v1";
 
 const GEMINI_FREE_MODELS = [
   "gemini-3.5-flash-lite",
@@ -118,6 +119,14 @@ function createEmptyDailySession(dateStr = getLocalDateStr(0)) {
   };
 }
 
+function createEmptyStreak() {
+  return {
+    currentStreak: 0,
+    longestStreak: 0,
+    lastCompletedDate: null
+  };
+}
+
 let state = {
   files: [],
   settings: {
@@ -125,6 +134,7 @@ let state = {
     targetLang: "tr",
     geminiApiKey: ""
   },
+  streak: createEmptyStreak(),
   dailySession: createEmptyDailySession(""),
   currentStep: 1,
   currentIndex: 0,
@@ -149,6 +159,9 @@ let state = {
 };
 
 // ---------- DOM Elements ----------
+const streakBadgeEl = document.getElementById("streakBadge");
+const streakCountEl = document.getElementById("streakCount");
+
 const googleSignInBtn = document.getElementById("googleSignInBtn");
 const userProfileEl = document.getElementById("userProfile");
 const userNameEl = document.getElementById("userName");
@@ -185,6 +198,87 @@ const progressBarFill = document.getElementById("progressBarFill");
 const progressText = document.getElementById("progressText");
 const stepTabs = document.querySelectorAll(".step-tab");
 
+// ---------- Daily Streak Logic ----------
+function normalizeStreak() {
+  if (!state.streak || typeof state.streak !== "object") {
+    state.streak = createEmptyStreak();
+  }
+  const today = getLocalDateStr(0);
+  const yesterday = getLocalDateStr(-1);
+  const last = state.streak.lastCompletedDate;
+
+  if (last && last !== today && last !== yesterday) {
+    state.streak.currentStreak = 0;
+  }
+}
+
+function isDailyWorkComplete() {
+  const items = state.dailySession.items || [];
+  if (!items.length) return false;
+
+  return items.every(
+    (it) =>
+      Boolean(state.writeResults[it.wordId]?.answered) &&
+      Boolean(state.satResults[it.wordId]?.answered)
+  );
+}
+
+function checkAndUpdateDailyStreak() {
+  normalizeStreak();
+  const today = getLocalDateStr(0);
+
+  if (state.streak.lastCompletedDate === today) {
+    renderStreakUI();
+    return;
+  }
+
+  if (!isDailyWorkComplete()) {
+    renderStreakUI();
+    return;
+  }
+
+  const yesterday = getLocalDateStr(-1);
+  if (state.streak.lastCompletedDate === yesterday) {
+    state.streak.currentStreak = (state.streak.currentStreak || 0) + 1;
+  } else {
+    state.streak.currentStreak = 1;
+  }
+
+  state.streak.longestStreak = Math.max(
+    state.streak.longestStreak || 0,
+    state.streak.currentStreak
+  );
+  state.streak.lastCompletedDate = today;
+
+  saveState();
+  renderStreakUI({ justLit: true });
+}
+
+function renderStreakUI({ justLit = false } = {}) {
+  if (!streakBadgeEl || !streakCountEl) return;
+  normalizeStreak();
+
+  const today = getLocalDateStr(0);
+  const isLitToday = state.streak.lastCompletedDate === today;
+  const count = state.streak.currentStreak || 0;
+  const best = state.streak.longestStreak || 0;
+
+  streakCountEl.textContent = String(count);
+  streakBadgeEl.classList.toggle("lit", isLitToday);
+  streakBadgeEl.classList.toggle("unlit", !isLitToday);
+
+  streakBadgeEl.title = isLitToday
+    ? `Daily streak lit! ${count} day${count === 1 ? "" : "s"} in a row (Best: ${best})`
+    : `Finish today's Step 3 (Write It) & Step 4 (Questions) to light your streak! (Best: ${best})`;
+
+  if (justLit) {
+    streakBadgeEl.classList.remove("just-lit");
+    void streakBadgeEl.offsetWidth; // Restart animation
+    streakBadgeEl.classList.add("just-lit");
+    setTimeout(() => streakBadgeEl.classList.remove("just-lit"), 650);
+  }
+}
+
 // ---------- Auth & Firestore Sync ----------
 function setAuthStatus(msg, isError = false) {
   if (!authStatusEl) return;
@@ -206,6 +300,7 @@ function createDefaultUserData() {
       targetLang: "tr",
       geminiApiKey: ""
     },
+    streak: createEmptyStreak(),
     dailySession: createEmptyDailySession(getLocalDateStr(0)),
     writeResults: {},
     satResults: {},
@@ -251,6 +346,7 @@ function clearLocalWorkspace() {
     targetLang: "tr",
     geminiApiKey: ""
   };
+  state.streak = createEmptyStreak();
   state.dailySession = createEmptyDailySession(getLocalDateStr(0));
   state.currentStep = 1;
   state.currentIndex = 0;
@@ -267,6 +363,7 @@ function clearLocalWorkspace() {
     localStorage.removeItem(STORAGE_KEY);
     localStorage.removeItem(SETTINGS_KEY);
     localStorage.removeItem(SESSION_KEY);
+    localStorage.removeItem(STREAK_KEY);
   } catch (_) {}
 
   syncSettingsInputs();
@@ -297,6 +394,7 @@ async function saveUserData(uid) {
       {
         files: state.files,
         settings: state.settings,
+        streak: state.streak,
         dailySession: state.dailySession,
         writeResults: state.writeResults,
         satResults: state.satResults,
@@ -366,6 +464,7 @@ onAuthStateChanged(auth, async (user) => {
     setAuthStatus("Syncing your account...");
     const localFilesBeforeSync = Array.isArray(state.files) ? [...state.files] : [];
     const localSettingsBeforeSync = { ...state.settings };
+    const localStreakBeforeSync = { ...state.streak };
     const { data: cloudData, created, failed } = await loadOrCreateUserData(user.uid);
 
     if (failed || !cloudData) return;
@@ -399,6 +498,19 @@ onAuthStateChanged(auth, async (user) => {
       if (!cloudSettings.geminiApiKey && localSettingsBeforeSync.geminiApiKey) {
         shouldPushToCloud = true;
       }
+
+      if (cloudData.streak && typeof cloudData.streak === "object") {
+        state.streak = {
+          ...createEmptyStreak(),
+          ...cloudData.streak
+        };
+      } else if (localStreakBeforeSync.currentStreak > 0) {
+        state.streak = localStreakBeforeSync;
+        shouldPushToCloud = true;
+      } else {
+        state.streak = createEmptyStreak();
+      }
+      normalizeStreak();
 
       syncSettingsInputs();
 
@@ -680,6 +792,19 @@ function init() {
   } catch (e) {}
 
   try {
+    const savedStreak = JSON.parse(localStorage.getItem(STREAK_KEY) || "null");
+    if (savedStreak && typeof savedStreak === "object") {
+      state.streak = {
+        ...createEmptyStreak(),
+        ...savedStreak
+      };
+    }
+  } catch (e) {
+    state.streak = createEmptyStreak();
+  }
+  normalizeStreak();
+
+  try {
     const savedSession = JSON.parse(localStorage.getItem(SESSION_KEY) || "null");
     if (savedSession && savedSession.date === getLocalDateStr(0) && Array.isArray(savedSession.items)) {
       state.dailySession = {
@@ -703,6 +828,7 @@ function saveState() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state.files));
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings));
     localStorage.setItem(SESSION_KEY, JSON.stringify(state.dailySession));
+    localStorage.setItem(STREAK_KEY, JSON.stringify(state.streak));
   } catch (err) {
     console.warn("Could not save to localStorage:", err);
     setUploadStatus("File loaded, but browser storage is full. Remove unused files to save.", true);
@@ -2123,7 +2249,6 @@ ${lastParagraph}`;
 async function callGeminiApi(prompt, apiKey, { maxOutputTokens = 2048, jsonMode = false } = {}) {
   let lastError = "Could not reach Gemini API.";
 
-  // Put the last known working model first so we don't waste time retrying dead ones
   const modelsToTry = cachedWorkingGeminiModel
     ? [cachedWorkingGeminiModel, ...GEMINI_FREE_MODELS.filter((m) => m !== cachedWorkingGeminiModel)]
     : GEMINI_FREE_MODELS;
@@ -2258,7 +2383,6 @@ async function generateReadingPassage() {
       throw new Error("The AI returned an empty passage. Please try generating again.");
     }
 
-    // Fast append-only pass if under 600 words or missing any daily word
     const currentCount = countPassageWords(paragraphs, langCode);
     const { counts } = analyzeAndHighlightPassage(paragraphs, words);
     const missingWords = words.filter((w) => (counts[w.id] || 0) === 0);
@@ -2363,6 +2487,7 @@ function analyzeAndHighlightPassage(paragraphs, words) {
 
 // ---------- Sidebar Rendering ----------
 function renderAll() {
+  renderStreakUI();
   renderFileList();
   renderProgressStats();
   renderStudyStage();
@@ -2875,6 +3000,7 @@ function renderStep3(w, total) {
       saveState();
     }
 
+    checkAndUpdateDailyStreak();
     renderProgressStats();
     renderStudyStage();
   });
@@ -3222,6 +3348,7 @@ function renderStep4(w, todayWords, allCheckedWords) {
         saveState();
       }
 
+      checkAndUpdateDailyStreak();
       renderProgressStats();
       renderStudyStage();
     });
