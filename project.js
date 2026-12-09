@@ -54,10 +54,10 @@ const SETTINGS_KEY = "vocablab_settings_v2";
 const SESSION_KEY = "vocablab_daily_session_v3";
 
 const GEMINI_FREE_MODELS = [
-  "gemini-2.5-flash",
-  "gemini-2.0-flash",
-  "gemini-2.5-flash-lite",
-  "gemini-2.0-flash-lite"
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-3.6-flash",
+  "gemini-4-hydrogen"
 ];
 
 let cachedWorkingGeminiModel = null;
