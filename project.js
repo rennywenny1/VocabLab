@@ -3223,10 +3223,10 @@ function renderStep1(w, total) {
   const ipaDisplay = w.ipa || (wordLang === "en" ? "(Click 'Fetch Translation & Details' below)" : "");
   const translationText =
     w.turkish || "Not translated yet — click the button above or 'Enrich Today's Words'";
-  const example =
-    w.example && !isPlaceholderExample(w.word, w.example)
-      ? highlightTargetWord(w.example, w.word, wordLang)
-      : "No example sentence yet — click 'Fetch Translation & Details' or 'Enrich Today's Words'.";
+  const hasRealExample = Boolean(w.example && !isPlaceholderExample(w.word, w.example));
+  const example = hasRealExample
+    ? highlightTargetWord(w.example, w.word, wordLang)
+    : "No example sentence yet — click 'Fetch Translation & Details' or 'Enrich Today's Words'.";
 
   studyStageEl.innerHTML = `
     ${renderCardMetaBar(w)}
@@ -3256,7 +3256,14 @@ function renderStep1(w, total) {
       </div>
 
       <div class="card-section">
-        <div class="section-label">Example Sentence</div>
+        <div class="word-title-row" style="gap:8px;margin-bottom:6px;">
+          <div class="section-label" style="margin:0;">Example Sentence</div>
+          ${
+            hasRealExample
+              ? `<button id="speakExampleBtn" class="speak-btn" style="width:28px;height:28px;font-size:0.9rem;" title="Pronounce example sentence" type="button">🔊</button>`
+              : ""
+          }
+        </div>
         <p class="example-text">${example}</p>
       </div>
     </article>
@@ -3265,6 +3272,9 @@ function renderStep1(w, total) {
   `;
 
   document.getElementById("speakBtn")?.addEventListener("click", () => speakWord(w.word, w.fileLang));
+  document.getElementById("speakExampleBtn")?.addEventListener("click", () => {
+    speakWord(w.example, w.fileLang);
+  });
   document.getElementById("enrichSingleBtn")?.addEventListener("click", () => {
     const ref = findWordRef(w.fileId, w.id);
     if (ref && !state.isEnriching) {
@@ -3518,7 +3528,7 @@ function renderStep3(w, total) {
   bindNavButtons();
 }
 
-// STEP 4: Questions (Fast One-at-a-Time Generation, SAT Style & Default Modes + Translate Button)
+// STEP 4: Questions (Fast One-at-a-Time Generation, SAT Style & Default Modes + Translate & Speak Buttons)
 function renderStep4(w, todayWords, allCheckedWords) {
   const wordLang = resolveWordLang(w.word, w.fileLang);
   const isEnglish = wordLang === "en";
@@ -3582,6 +3592,10 @@ function renderStep4(w, todayWords, allCheckedWords) {
   const formattedPassage = escapeHtml(passageRaw).replace(
     /_{3,}/g,
     `<span class="sat-blank">${displayBlank}</span>`
+  );
+  const spokenQuestionText = passageRaw.replace(
+    /_{3,}/g,
+    ss.answered ? w.word : "blank"
   );
 
   const transKey = `${w.id}::${effectiveMode}::${level}::${targetLang}`;
@@ -3688,6 +3702,13 @@ function renderStep4(w, todayWords, allCheckedWords) {
                     : `Translate to ${escapeHtml(targetLangName)}`
                 }
               </button>
+              <button
+                id="speakQuestionBtn"
+                class="speak-btn"
+                style="width:30px;height:30px;font-size:0.92rem;"
+                title="Pronounce question sentence"
+                type="button"
+              >🔊</button>
             </div>`
           : ""
       }
@@ -3815,6 +3836,10 @@ function renderStep4(w, todayWords, allCheckedWords) {
       };
     }
     renderStudyStage();
+  });
+
+  document.getElementById("speakQuestionBtn")?.addEventListener("click", () => {
+    speakWord(spokenQuestionText, w.fileLang);
   });
 
   document.getElementById("focusSatKeyBtn")?.addEventListener("click", () => {
