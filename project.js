@@ -170,7 +170,6 @@ const satStatsEl = document.getElementById("satStats");
 const tomorrowCountEl = document.getElementById("tomorrowCount");
 const targetLangSelect = document.getElementById("targetLangSelect");
 const enrichBtn = document.getElementById("enrichBtn");
-const enrichAllBtn = document.getElementById("enrichAllBtn");
 const enrichStatusEl = document.getElementById("enrichStatus");
 
 const geminiApiKeyInput = document.getElementById("geminiApiKeyInput");
@@ -1023,16 +1022,7 @@ function bindEvents() {
       state.stopEnrichRequested = true;
       setStatus("Stopping after current word...");
     } else {
-      enrichSelectedWords({ scope: "today" });
-    }
-  });
-
-  enrichAllBtn?.addEventListener("click", () => {
-    if (state.isEnriching) {
-      state.stopEnrichRequested = true;
-      setStatus("Stopping after current word...");
-    } else {
-      enrichSelectedWords({ scope: "all" });
+      enrichSelectedWords();
     }
   });
 
@@ -1690,7 +1680,6 @@ function isPlaceholderExample(word, example) {
   if (!example) return true;
   const trimmed = example.trim();
   if (!trimmed) return true;
-  // Detect the old "word — definition." placeholder
   return trimmed.startsWith(`${word} — `);
 }
 
@@ -1770,77 +1759,44 @@ async function generateExamplesBatch(targetEntries, apiKey) {
   }
 }
 
-async function enrichSelectedWords({ scope = "today", singleTarget = null } = {}) {
+async function enrichSelectedWords({ singleTarget = null } = {}) {
   const targets = [];
 
   if (singleTarget) {
     targets.push(singleTarget);
-  } else if (scope === "today") {
+  } else {
     for (const item of state.dailySession.items || []) {
       const file = state.files.find((f) => f.id === item.fileId);
       const ref = file?.words.find((w) => w.id === item.wordId);
       if (
         ref &&
-        (!ref.ipa ||
-          !ref.turkish ||
-          isPlaceholderExample(ref.word, ref.example) ||
-          !ref.satAiGenerated)
+        (!ref.ipa || !ref.turkish || isPlaceholderExample(ref.word, ref.example))
       ) {
         targets.push({ ref, fileLang: file.lang || "en" });
       }
     }
-  } else {
-    state.files
-      .filter((f) => f.checked)
-      .forEach((f) => {
-        f.words.forEach((w) => {
-          if (
-            !w.ipa ||
-            !w.turkish ||
-            isPlaceholderExample(w.word, w.example) ||
-            !w.satAiGenerated
-          ) {
-            targets.push({ ref: w, fileLang: f.lang || "en" });
-          }
-        });
-      });
   }
 
   if (!targets.length) {
-    setStatus(
-      scope === "today"
-        ? "All of today's words are already enriched!"
-        : "All words in selected files are already enriched!"
-    );
+    setStatus("All of today's words are already enriched!");
     return;
   }
 
   state.isEnriching = true;
   state.stopEnrichRequested = false;
   enrichBtn.textContent = "Stop Enriching";
-  if (enrichAllBtn) enrichAllBtn.disabled = true;
 
   try {
     await enrichWithTranslateAndDictionary(targets);
 
     const apiKey = (state.settings.geminiApiKey || "").trim();
     if (apiKey && !state.stopEnrichRequested) {
-      // Generate natural example sentences for any words still missing a real example (especially non-English)
       const needExamples = targets.filter(
         (t) => !t.ref.exampleAiGenerated && isPlaceholderExample(t.ref.word, t.ref.example)
       );
       if (needExamples.length) {
         setStatus(`Generating example sentences (${needExamples.length} word(s))...`);
         await generateExamplesBatch(needExamples, apiKey);
-      }
-
-      // Generate authentic SAT-style questions for English words
-      const needSat = targets.filter(
-        (t) => resolveWordLang(t.ref.word, t.fileLang) === "en" && !t.ref.satAiGenerated
-      );
-      if (needSat.length && !state.stopEnrichRequested) {
-        setStatus(`Generating SAT context questions (${needSat.length} English word(s))...`);
-        await generateSatQuestionsBatch(needSat, apiKey);
       }
     }
 
@@ -1859,7 +1815,6 @@ async function enrichSelectedWords({ scope = "today", singleTarget = null } = {}
     state.isEnriching = false;
     state.stopEnrichRequested = false;
     enrichBtn.textContent = "Enrich Today's Words";
-    if (enrichAllBtn) enrichAllBtn.disabled = false;
   }
 }
 
@@ -1929,35 +1884,24 @@ async function enrichWithTranslateAndDictionary(targetEntries) {
       w.example = buildContextualExample(w.word, w.pos, w.definition, wordLang);
     }
 
-    if (!w.satPassage && !isPlaceholderExample(w.word, w.example)) {
-      const wordRegex = buildWordMatchRegex(w.word, wordLang);
-      if (wordRegex.test(w.example)) {
-        w.satPassage = w.example.replace(wordRegex, "______");
-      }
-    }
-
     saveState();
     if (i === 0 || (i + 1) % 3 === 0 || targetEntries.length === 1) {
       renderStudyStage();
     }
 
     if (targetEntries.length > 1 && i < targetEntries.length - 1) {
-      await sleep(300);
+      await sleep(250);
     }
   }
 }
 
-// ---------- Step 4: SAT Style & Default Mode Question Generators (Gemini AI) ----------
-function buildSatBatchPrompt(entries) {
-  const list = entries
-    .map(
-      (e, idx) =>
-        `${idx + 1}. id="${e.ref.id}" | word="${e.ref.word}" | pos="${e.ref.pos || "any"}" | meaning="${e.ref.definition}"`
-    )
-    .join("\n");
-
+// ---------- Step 4: One-at-a-Time Question Generator (SAT Style & Default Modes) ----------
+function buildSingleSatPrompt(wordObj) {
   return `You are an official Digital SAT Reading & Writing item writer.
-For each English vocabulary word below, write an authentic SAT "Words in Context" question.
+Write ONE authentic SAT "Words in Context" question for this English word:
+- Word: "${wordObj.word}"
+- Part of speech: "${wordObj.pos || "any"}"
+- Meaning: "${wordObj.definition}"
 
 STYLE EXAMPLE (match this exact quality, tone, and structure):
 Word: "dogmatic"
@@ -1965,50 +1909,37 @@ Passage: "Rejecting the premise that the literary magazine Ebony and Topaz (1927
 Distractors: ["proficient", "ambiguous", "unpretentious"]
 
 STRICT RULES:
-1. Each passage MUST be 2–3 sophisticated academic, historical, scientific, or literary sentences in English.
-2. NEVER define the word directly, NEVER use dashes to explain the meaning, and NEVER mention the target word itself in the passage.
-3. Instead, use strong logical contrast, cause-and-effect, or concrete evidence so that ONLY the target word logically completes the blank (written as exactly six underscores: ______).
+1. Write 2–3 sophisticated academic, historical, scientific, or literary sentences in English.
+2. NEVER define the word directly, NEVER use dashes to explain the meaning, and NEVER include the target word itself in the passage.
+3. Use strong logical contrast, cause-and-effect, or concrete evidence so ONLY the target word logically completes the blank (written as exactly six underscores: ______).
 4. Provide 3 plausible English distractors of the SAME part of speech that do NOT fit the context.
-5. Return ONLY valid JSON (no markdown fences, no commentary) as an array of objects:
-[
-  { "id": "...", "passage": "...", "distractors": ["...", "...", "..."] }
-]
-
-WORDS:
-${list}`;
+5. Return ONLY valid JSON (no markdown fences, no commentary):
+{ "passage": "...", "distractors": ["...", "...", "..."] }`;
 }
 
-function buildDefaultQuestionsBatchPrompt(entries, level) {
+function buildSingleDefaultQuestionPrompt(wordObj, langName, level) {
   const levelGuide =
     level === "easy"
       ? "EASY (A1–A2 beginner level): Write 1 short, clear, everyday sentence using basic vocabulary and simple grammar so a new learner can understand it easily."
       : level === "medium"
       ? "MEDIUM (B1 intermediate level): Write 1–2 natural, clear everyday sentences with moderate vocabulary and clear context clues."
-      : "HARD (B2–C1 upper-intermediate/advanced level): Write 1–2 thoughtful, natural sentences with richer vocabulary and nuanced context clues, but keep them readable and NOT overly dense or convoluted.";
+      : "HARD (B2–C1 upper-intermediate/advanced level): Write 1–2 thoughtful, natural sentences with richer vocabulary and nuanced context clues, but keep them readable and NOT overly complex.";
 
-  const list = entries
-    .map((e, idx) => {
-      const langName = getLangName(resolveWordLang(e.ref.word, e.fileLang));
-      return `${idx + 1}. id="${e.ref.id}" | word="${e.ref.word}" | pos="${e.ref.pos || "any"}" | language="${langName}" | meaning="${e.ref.definition}"`;
-    })
-    .join("\n");
-
-  return `You are a friendly language teacher creating fill-in-the-blank multiple-choice questions.
-DIFFICULTY LEVEL: ${levelGuide}
+  return `You are a friendly language teacher creating ONE fill-in-the-blank multiple-choice question.
+- Target word: "${wordObj.word}"
+- Part of speech: "${wordObj.pos || "any"}"
+- Language: "${langName}"
+- Meaning: "${wordObj.definition}"
+- Difficulty level: ${levelGuide}
 
 STRICT RULES:
-1. Write each question strictly in the word's specified language.
+1. Write the sentence strictly in ${langName}.
 2. Replace the target word with exactly six underscores: ______.
 3. NEVER define the word in dashes or parentheses, and NEVER include the target word itself in the sentence.
 4. Make the context clear enough that only the target word fits naturally.
-5. Provide 3 plausible distractors in the SAME language and SAME part of speech that do NOT fit the blank.
+5. Provide 3 plausible distractors in ${langName} of the SAME part of speech that do NOT fit the blank.
 6. Return ONLY valid JSON (no markdown fences, no commentary):
-[
-  { "id": "...", "passage": "...", "distractors": ["...", "...", "..."] }
-]
-
-WORDS:
-${list}`;
+{ "passage": "...", "distractors": ["...", "...", "..."] }`;
 }
 
 function extractJsonArray(rawText) {
@@ -2027,72 +1958,23 @@ function extractJsonArray(rawText) {
   }
 }
 
-async function generateSatQuestionsBatch(targetEntries, apiKey) {
-  const BATCH_SIZE = 6;
-  for (let i = 0; i < targetEntries.length; i += BATCH_SIZE) {
-    if (state.stopEnrichRequested) break;
-    const chunk = targetEntries.slice(i, i + BATCH_SIZE);
-    const prompt = buildSatBatchPrompt(chunk);
-    const { text } = await callGeminiApi(prompt, apiKey);
-    const parsed = extractJsonArray(text);
-    if (!parsed) continue;
-
-    for (const item of parsed) {
-      const match = chunk.find((e) => e.ref.id === item.id);
-      if (!match) continue;
-      const passage = String(item.passage || "").trim();
-      if (passage && /_{3,}/.test(passage)) {
-        match.ref.satPassage = passage;
-        match.ref.satAiGenerated = true;
-        if (Array.isArray(item.distractors) && item.distractors.length >= 3) {
-          match.ref.satDistractors = item.distractors
-            .map((d) => String(d || "").trim())
-            .filter(Boolean)
-            .slice(0, 3);
-        }
-        if (state.satResults[match.ref.id] && !state.satResults[match.ref.id].answered) {
-          delete state.satResults[match.ref.id];
-        }
-      }
-    }
-    saveState();
+function extractJsonObject(rawText) {
+  const cleaned = String(rawText || "")
+    .replace(/```json/gi, "")
+    .replace(/```/g, "")
+    .trim();
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(cleaned.slice(start, end + 1));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch (_) {
+    return null;
   }
 }
 
-async function generateDefaultQuestionsBatch(targetEntries, level, apiKey) {
-  const BATCH_SIZE = 6;
-  for (let i = 0; i < targetEntries.length; i += BATCH_SIZE) {
-    if (state.stopEnrichRequested) break;
-    const chunk = targetEntries.slice(i, i + BATCH_SIZE);
-    const prompt = buildDefaultQuestionsBatchPrompt(chunk, level);
-    const { text } = await callGeminiApi(prompt, apiKey);
-    const parsed = extractJsonArray(text);
-    if (!parsed) continue;
-
-    for (const item of parsed) {
-      const match = chunk.find((e) => e.ref.id === item.id);
-      if (!match) continue;
-      const passage = String(item.passage || "").trim();
-      if (passage && /_{3,}/.test(passage)) {
-        if (!match.ref.defaultQuestions || typeof match.ref.defaultQuestions !== "object") {
-          match.ref.defaultQuestions = {};
-        }
-        match.ref.defaultQuestions[level] = {
-          passage,
-          distractors: Array.isArray(item.distractors)
-            ? item.distractors.map((d) => String(d || "").trim()).filter(Boolean).slice(0, 3)
-            : []
-        };
-        if (state.satResults[match.ref.id] && !state.satResults[match.ref.id].answered) {
-          delete state.satResults[match.ref.id];
-        }
-      }
-    }
-    saveState();
-  }
-}
-
-async function generateStep4Questions({ mode, level = "easy", forceAll = false } = {}) {
+async function generateSingleStep4Question(wordObj, mode, level = "easy") {
   const apiKey = (state.settings.geminiApiKey || "").trim();
   if (!apiKey) {
     state.satError = "Add your free Gemini API key in Section 5 of the sidebar to generate questions.";
@@ -2101,42 +1983,56 @@ async function generateStep4Questions({ mode, level = "easy", forceAll = false }
     return;
   }
 
-  const targets = [];
-  for (const item of state.dailySession.items || []) {
-    const file = state.files.find((f) => f.id === item.fileId);
-    const ref = file?.words.find((w) => w.id === item.wordId);
-    if (!ref) continue;
-    const fileLang = file.lang || "en";
-    const wordLang = resolveWordLang(ref.word, fileLang);
+  const ref = findWordRef(wordObj.fileId, wordObj.id);
+  if (!ref) return;
 
-    if (mode === "sat") {
-      if (wordLang === "en" && (forceAll || !ref.satAiGenerated)) {
-        targets.push({ ref, fileLang });
-      }
-    } else {
-      const existing = ref.defaultQuestions?.[level];
-      if (forceAll || !existing?.passage) {
-        targets.push({ ref, fileLang });
-      }
-    }
-  }
-
-  if (!targets.length) return;
+  const langCode = resolveWordLang(wordObj.word, wordObj.fileLang);
+  const langName = getLangName(langCode);
 
   state.isGeneratingSat = true;
   state.satError = "";
   renderStudyStage();
 
   try {
-    if (mode === "sat") {
-      await generateSatQuestionsBatch(targets, apiKey);
-    } else {
-      await generateDefaultQuestionsBatch(targets, level, apiKey);
+    const prompt =
+      mode === "sat"
+        ? buildSingleSatPrompt(ref)
+        : buildSingleDefaultQuestionPrompt(ref, langName, level);
+
+    const { text } = await callGeminiApi(prompt, apiKey);
+    const parsed = extractJsonObject(text);
+
+    const passage = String(parsed?.passage || "").trim();
+    if (!passage || !/_{3,}/.test(passage)) {
+      throw new Error("The AI returned an unexpected format. Please click Generate again.");
     }
+
+    const distractors = Array.isArray(parsed.distractors)
+      ? parsed.distractors.map((d) => String(d || "").trim()).filter(Boolean).slice(0, 3)
+      : [];
+
+    if (mode === "sat") {
+      ref.satPassage = passage;
+      ref.satAiGenerated = true;
+      if (distractors.length >= 3) {
+        ref.satDistractors = distractors;
+      }
+    } else {
+      if (!ref.defaultQuestions || typeof ref.defaultQuestions !== "object") {
+        ref.defaultQuestions = {};
+      }
+      ref.defaultQuestions[level] = {
+        passage,
+        distractors
+      };
+    }
+
+    // Reset this word's current Step 4 card state so the new question & options appear fresh
+    delete state.satResults[ref.id];
     saveState();
   } catch (err) {
     console.error("Question generation failed:", err);
-    state.satError = err.message || "Could not generate questions.";
+    state.satError = err.message || "Could not generate question.";
   } finally {
     state.isGeneratingSat = false;
     renderStudyStage();
@@ -2555,6 +2451,7 @@ function switchStep(step) {
   state.currentStep = step;
   state.currentIndex = 0;
   state.isFlipped = false;
+  state.satError = "";
 
   stepTabs.forEach((tab) => {
     tab.classList.toggle("active", Number(tab.dataset.step) === step);
@@ -2569,6 +2466,7 @@ function nextCard() {
   if (state.currentIndex < words.length - 1) {
     state.currentIndex++;
     state.isFlipped = false;
+    state.satError = "";
     renderStudyStage();
   } else if (state.currentStep < 5) {
     switchStep(state.currentStep + 1);
@@ -2579,6 +2477,7 @@ function prevCard() {
   if (state.currentIndex > 0) {
     state.currentIndex--;
     state.isFlipped = false;
+    state.satError = "";
     renderStudyStage();
   }
 }
@@ -2969,7 +2868,7 @@ function renderStep3(w, total) {
   bindNavButtons();
 }
 
-// STEP 4: Questions (SAT Style for English + Default Mode with Easy/Medium/Hard for All Languages + Translate Button)
+// STEP 4: Questions (One-at-a-Time Generation, SAT Style & Default Modes + Translate Button)
 function renderStep4(w, todayWords, allCheckedWords) {
   const wordLang = resolveWordLang(w.word, w.fileLang);
   const isEnglish = wordLang === "en";
@@ -2978,7 +2877,6 @@ function renderStep4(w, todayWords, allCheckedWords) {
   const targetLang = state.settings.targetLang || "tr";
   const targetLangName = getLangName(targetLang);
 
-  // Pick distractors & passage based on mode + level
   let customDistractors = w.satDistractors || [];
   let passageRaw = "";
   let hasGeneratedCurrent = false;
@@ -2999,8 +2897,8 @@ function renderStep4(w, todayWords, allCheckedWords) {
     }
   }
 
-  // Fallback to clean example sentence if AI question not generated yet
   let isPlaceholderPassage = false;
+  const levelCap = level.charAt(0).toUpperCase() + level.slice(1);
   if (!passageRaw) {
     const wordRegex = buildWordMatchRegex(w.word, wordLang);
     if (w.example && !isPlaceholderExample(w.word, w.example) && wordRegex.test(w.example)) {
@@ -3009,8 +2907,8 @@ function renderStep4(w, todayWords, allCheckedWords) {
       isPlaceholderPassage = true;
       passageRaw =
         effectiveMode === "sat"
-          ? "Click 'Generate SAT Questions' above to create an authentic SAT context passage for this word: ______."
-          : `Click 'Generate ${level.charAt(0).toUpperCase() + level.slice(1)} Questions' above to create a ${level} multiple-choice sentence in ${getLangName(wordLang)}: ______.`;
+          ? "Click 'Generate SAT Question' above to create an authentic SAT context passage for this word: ______."
+          : `Click 'Generate ${levelCap} Question' above to create a ${level} multiple-choice sentence in ${getLangName(wordLang)}: ______.`;
     }
   }
 
@@ -3030,13 +2928,6 @@ function renderStep4(w, todayWords, allCheckedWords) {
   const ss = state.satResults[w.id];
   const hasKey = Boolean((state.settings.geminiApiKey || "").trim());
 
-  const missingCount =
-    effectiveMode === "sat"
-      ? todayWords.filter(
-          (item) => resolveWordLang(item.word, item.fileLang) === "en" && !item.satAiGenerated
-        ).length
-      : todayWords.filter((item) => !item.defaultQuestions?.[level]?.passage).length;
-
   const displayBlank = ss.answered ? escapeHtml(w.word) : "&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;";
   const formattedPassage = escapeHtml(passageRaw).replace(
     /_{3,}/g,
@@ -3052,7 +2943,6 @@ function renderStep4(w, todayWords, allCheckedWords) {
   };
 
   const letters = ["a)", "b)", "c)", "d)"];
-  const levelCap = level.charAt(0).toUpperCase() + level.slice(1);
 
   studyStageEl.innerHTML = `
     ${renderCardMetaBar(w)}
@@ -3082,14 +2972,14 @@ function renderStep4(w, todayWords, allCheckedWords) {
           }>
             ${
               state.isGeneratingSat
-                ? "Generating Questions..."
+                ? "Generating Question..."
                 : effectiveMode === "sat"
-                ? missingCount > 0
-                  ? `Generate SAT Questions (${missingCount})`
-                  : "Regenerate SAT Questions"
-                : missingCount > 0
-                ? `Generate ${levelCap} Questions (${missingCount})`
-                : `Regenerate ${levelCap} Questions`
+                ? hasGeneratedCurrent
+                  ? "Regenerate SAT Question"
+                  : "Generate SAT Question"
+                : hasGeneratedCurrent
+                ? `Regenerate ${levelCap} Question`
+                : `Generate ${levelCap} Question`
             }
           </button>
         </div>
@@ -3238,11 +3128,7 @@ function renderStep4(w, todayWords, allCheckedWords) {
   });
 
   document.getElementById("generateSatBtn")?.addEventListener("click", () => {
-    generateStep4Questions({
-      mode: effectiveMode,
-      level,
-      forceAll: missingCount === 0
-    });
+    generateSingleStep4Question(w, effectiveMode, level);
   });
 
   document.getElementById("translateQuestionBtn")?.addEventListener("click", async () => {
