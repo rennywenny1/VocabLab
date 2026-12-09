@@ -509,7 +509,7 @@ async function addFriendByCode(rawCode) {
     }
 
     const target = codeSnap.data();
-    const targetUid = target?.uid;
+    const targetUid = String(target?.uid || "").trim();
     if (!targetUid) {
       setFriendsStatus("Invalid friend code record.", true);
       return;
@@ -522,19 +522,16 @@ async function addFriendByCode(rawCode) {
 
     const pairId = [currentUser.uid, targetUid].sort().join("_");
     const pairRef = doc(db, "friendships", pairId);
-    const existingPair = await getDoc(pairRef);
 
-    if (existingPair.exists()) {
-      setFriendsStatus(`Already friends with ${target.displayName || "this user"}.`);
-      await loadFriendsAndStreaks();
-      return;
-    }
-
-    await setDoc(pairRef, {
-      users: [currentUser.uid, targetUid].sort(),
-      status: "accepted",
-      createdAt: new Date().toISOString()
-    });
+    await setDoc(
+      pairRef,
+      {
+        users: [currentUser.uid, targetUid].sort(),
+        status: "accepted",
+        createdAt: new Date().toISOString()
+      },
+      { merge: true }
+    );
 
     if (friendCodeInput) friendCodeInput.value = "";
     setFriendsStatus(`Added ${target.displayName || "friend"}!`);
@@ -1264,9 +1261,7 @@ function init() {
         ...savedStreak
       };
     }
-  } catch (e) {
-    state.streak = createEmptyStreak();
-  }
+  } catch (e) {}
   normalizeStreak();
 
   try {
