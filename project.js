@@ -4,6 +4,8 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signOut,
   onAuthStateChanged
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
@@ -51,6 +53,34 @@ const STORAGE_KEY = "vocablab_files_v1";
 const SETTINGS_KEY = "vocablab_settings_v2";
 const SESSION_KEY = "vocablab_daily_session_v3";
 
+const GEMINI_FREE_MODELS = [
+  "gemini-3.8-flash",
+  "gemini-4-hydrogen",
+  "gemini-3.6-flash",
+  "gemini-3.5-flash-lite"
+];
+
+const LANGUAGES = {
+  auto: { name: "Auto-detect", bcp47: "en-US" },
+  en: { name: "English", bcp47: "en-US" },
+  ko: { name: "Korean", bcp47: "ko-KR" },
+  it: { name: "Italian", bcp47: "it-IT" },
+  es: { name: "Spanish", bcp47: "es-ES" },
+  fr: { name: "French", bcp47: "fr-FR" },
+  de: { name: "German", bcp47: "de-DE" },
+  ja: { name: "Japanese", bcp47: "ja-JP" },
+  zh: { name: "Chinese", bcp47: "zh-CN" },
+  ar: { name: "Arabic", bcp47: "ar-SA" },
+  ru: { name: "Russian", bcp47: "ru-RU" },
+  pt: { name: "Portuguese", bcp47: "pt-PT" },
+  tr: { name: "Turkish", bcp47: "tr-TR" },
+  nl: { name: "Dutch", bcp47: "nl-NL" },
+  pl: { name: "Polish", bcp47: "pl-PL" },
+  el: { name: "Greek", bcp47: "el-GR" },
+  sv: { name: "Swedish", bcp47: "sv-SE" },
+  hi: { name: "Hindi", bcp47: "hi-IN" }
+};
+
 const DIFFICULTY_DAYS = {
   easy: 5,
   medium: 3,
@@ -72,26 +102,40 @@ const FALLBACK_DISTRACTORS = [
   "arbitrary"
 ];
 
-let state = {
-  files: [],
-  settings: {
-    dailyLimit: 15
-  },
-  // Daily queue locked for the current local date.
-  // New words are ALWAYS picked randomly from all checked files (existing & newly uploaded).
-  // Step 1 uses `items` in fixed order; Steps 2, 3, and 4 each use independent random sequences in `stepOrders`.
-  dailySession: {
-    date: "",
+let availableVoices = [];
+let voiceToastTimer = null;
+
+function createEmptyDailySession(dateStr = getLocalDateStr(0)) {
+  return {
+    date: dateStr,
     checkedSignature: "",
     randomPicked: true,
     items: [], // [{ fileId, wordId, source: "mistake" | "due" | "new" }]
-    stepOrders: { 2: [], 3: [], 4: [] }
+    stepOrders: { 2: [], 3: [], 4: [] },
+    readingPassage: null
+  };
+}
+
+let state = {
+  files: [],
+  settings: {
+    dailyLimit: 15,
+    targetLang: "tr",
+    geminiApiKey: ""
   },
+  dailySession: createEmptyDailySession(""),
   currentStep: 1,
   currentIndex: 0,
   isFlipped: false,
   isEnriching: false,
   stopEnrichRequested: false,
+  isGeneratingReading: false,
+  readingStyle: "scientific", // "scientific" | "sat"
+  readingTopic: "",
+  readingLangOverride: "auto",
+  hideReadingHighlights: false,
+  selectedReadingWordId: null,
+  readingError: "",
   writeResults: {}, // { [wordId]: { answered, correct, userInput, showHint } }
   satResults: {} // { [wordId]: { answered, selected, correct, options } }
 };
@@ -104,6 +148,7 @@ const userEmailEl = document.getElementById("userEmail");
 const signOutBtn = document.getElementById("signOutBtn");
 const authStatusEl = document.getElementById("authStatus");
 
+const uploadLangSelect = document.getElementById("uploadLangSelect");
 const uploadBox = document.getElementById("uploadBox");
 const pdfUpload = document.getElementById("pdfUpload");
 const uploadStatusEl = document.getElementById("uploadStatus");
@@ -117,13 +162,22 @@ const queueBreakdownEl = document.getElementById("queueBreakdown");
 const writeStatsEl = document.getElementById("writeStats");
 const satStatsEl = document.getElementById("satStats");
 const tomorrowCountEl = document.getElementById("tomorrowCount");
+const targetLangSelect = document.getElementById("targetLangSelect");
 const enrichBtn = document.getElementById("enrichBtn");
 const enrichAllBtn = document.getElementById("enrichAllBtn");
 const enrichStatusEl = document.getElementById("enrichStatus");
+
+const geminiApiKeyInput = document.getElementById("geminiApiKeyInput");
+const toggleApiKeyBtn = document.getElementById("toggleApiKeyBtn");
+const saveApiKeyBtn = document.getElementById("saveApiKeyBtn");
+const clearApiKeyBtn = document.getElementById("clearApiKeyBtn");
+const apiKeyStatusEl = document.getElementById("apiKeyStatus");
+
 const studyStageEl = document.getElementById("studyStage");
 const progressBarFill = document.getElementById("progressBarFill");
 const progressText = document.getElementById("progressText");
 const stepTabs = document.querySelectorAll(".step-tab");
+const voiceToastEl = document.getElementById("voiceToast");
 
 // ---------- Auth & Firestore Sync ----------
 function setAuthStatus(msg, isError = false) {
@@ -132,19 +186,21 @@ function setAuthStatus(msg, isError = false) {
   authStatusEl.textContent = msg;
 }
 
+function setApiKeyStatus(msg, isError = false) {
+  if (!apiKeyStatusEl) return;
+  apiKeyStatusEl.style.color = isError ? "var(--danger)" : "var(--primary)";
+  apiKeyStatusEl.textContent = msg;
+}
+
 function createDefaultUserData() {
   return {
     files: [],
     settings: {
-      dailyLimit: 15
+      dailyLimit: 15,
+      targetLang: "tr",
+      geminiApiKey: ""
     },
-    dailySession: {
-      date: getLocalDateStr(0),
-      checkedSignature: "",
-      randomPicked: true,
-      items: [],
-      stepOrders: { 2: [], 3: [], 4: [] }
-    },
+    dailySession: createEmptyDailySession(getLocalDateStr(0)),
     writeResults: {},
     satResults: {},
     createdAt: new Date().toISOString(),
@@ -157,15 +213,66 @@ async function signInWithGoogle() {
     setAuthStatus("Opening Google sign-in...");
     await signInWithPopup(auth, googleProvider);
   } catch (error) {
-    console.error("Google Sign-In failed:", error);
-    setAuthStatus(`Sign-in failed: ${error.message}`, true);
+    console.warn("Popup sign-in failed, checking fallback:", error);
+    const popupFallbackCodes = new Set([
+      "auth/popup-blocked",
+      "auth/operation-not-supported-in-this-environment",
+      "auth/web-storage-unsupported"
+    ]);
+    if (popupFallbackCodes.has(error?.code)) {
+      try {
+        setAuthStatus("Redirecting to Google sign-in...");
+        await signInWithRedirect(auth, googleProvider);
+        return;
+      } catch (redirectErr) {
+        console.error("Google redirect sign-in failed:", redirectErr);
+        setAuthStatus(`Sign-in failed: ${redirectErr.message}`, true);
+        return;
+      }
+    }
+    if (error?.code !== "auth/popup-closed-by-user") {
+      setAuthStatus(`Sign-in failed: ${error.message}`, true);
+    } else {
+      setAuthStatus("Sign-in cancelled.");
+    }
   }
+}
+
+function clearLocalWorkspace() {
+  state.files = [];
+  state.settings = {
+    dailyLimit: 15,
+    targetLang: "tr",
+    geminiApiKey: ""
+  };
+  state.dailySession = createEmptyDailySession(getLocalDateStr(0));
+  state.currentStep = 1;
+  state.currentIndex = 0;
+  state.isFlipped = false;
+  state.writeResults = {};
+  state.satResults = {};
+  state.selectedReadingWordId = null;
+  state.readingError = "";
+
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(SETTINGS_KEY);
+    localStorage.removeItem(SESSION_KEY);
+  } catch (_) {}
+
+  syncSettingsInputs();
+  stepTabs.forEach((tab) => {
+    tab.classList.toggle("active", Number(tab.dataset.step) === 1);
+  });
+  renderAll();
 }
 
 async function signOutUser() {
   try {
     await signOut(auth);
-    setAuthStatus("Signed out. Using local storage.");
+    clearLocalWorkspace();
+    setAuthStatus("Signed out. Local cache cleared.");
+    setApiKeyStatus("");
   } catch (error) {
     console.error("Sign-Out failed:", error);
     setAuthStatus(`Sign-out failed: ${error.message}`, true);
@@ -188,31 +295,32 @@ async function saveUserData(uid) {
       },
       { merge: true }
     );
+    setAuthStatus("Synced to cloud.");
   } catch (error) {
     console.error("Firestore save failed:", error);
-    setAuthStatus("Cloud sync failed. Changes saved locally.", true);
+    const reason = error?.code ? `${error.code}` : error.message;
+    setAuthStatus(`Cloud sync failed (${reason}). Saved locally.`, true);
   }
 }
 
 async function loadOrCreateUserData(uid) {
-  if (!uid) return { data: createDefaultUserData(), created: false };
+  if (!uid) return { data: createDefaultUserData(), created: false, failed: false };
 
   try {
     const userRef = doc(db, "users", uid);
     const snapshot = await getDoc(userRef);
 
     if (snapshot.exists()) {
-      return { data: snapshot.data(), created: false };
+      return { data: snapshot.data(), created: false, failed: false };
     }
 
-    // Document does not exist -> create a default blank starting point in Firestore
     const defaultData = createDefaultUserData();
     await setDoc(userRef, defaultData);
-    return { data: defaultData, created: true };
+    return { data: defaultData, created: true, failed: false };
   } catch (error) {
     console.error("Firestore load/create failed:", error);
-    setAuthStatus("Could not reach cloud storage. Starting with blank profile.", true);
-    return { data: createDefaultUserData(), created: false };
+    setAuthStatus(`Could not reach cloud storage (${error?.code || error.message}).`, true);
+    return { data: null, created: false, failed: true };
   }
 }
 
@@ -230,64 +338,108 @@ function updateAuthUI(user) {
   }
 }
 
+function syncSettingsInputs() {
+  if (dailyLimitInput) dailyLimitInput.value = state.settings.dailyLimit || 15;
+  if (targetLangSelect) targetLangSelect.value = state.settings.targetLang || "tr";
+  if (geminiApiKeyInput) geminiApiKeyInput.value = state.settings.geminiApiKey || "";
+  if (state.settings.geminiApiKey) {
+    setApiKeyStatus(currentUser ? "API key saved & synced." : "API key saved locally.");
+  } else {
+    setApiKeyStatus("");
+  }
+}
+
 onAuthStateChanged(auth, async (user) => {
   currentUser = user;
   updateAuthUI(user);
 
   if (user) {
     setAuthStatus("Syncing your account...");
-    const { data: cloudData, created } = await loadOrCreateUserData(user.uid);
+    const localFilesBeforeSync = Array.isArray(state.files) ? [...state.files] : [];
+    const localSettingsBeforeSync = { ...state.settings };
+    const { data: cloudData, created, failed } = await loadOrCreateUserData(user.uid);
 
+    if (failed || !cloudData) return;
+
+    let shouldPushToCloud = false;
     isSyncingFromCloud = true;
     try {
-      state.files = Array.isArray(cloudData.files) ? cloudData.files : [];
+      const cloudFiles = Array.isArray(cloudData.files) ? cloudData.files : [];
+
+      // Safe merge: if cloud is empty but user already uploaded local files before signing in, keep & upload them
+      if (cloudFiles.length === 0 && localFilesBeforeSync.length > 0) {
+        state.files = localFilesBeforeSync;
+        shouldPushToCloud = true;
+      } else {
+        state.files = cloudFiles;
+      }
+
       state.files.forEach((f) => {
+        if (!f.lang) f.lang = "en";
         if (Array.isArray(f.words)) f.words.forEach(ensureSrs);
       });
 
-      state.settings.dailyLimit =
-        cloudData.settings && Number.isInteger(cloudData.settings.dailyLimit)
-          ? cloudData.settings.dailyLimit
-          : 15;
-      if (dailyLimitInput) dailyLimitInput.value = state.settings.dailyLimit;
+      const cloudSettings = cloudData.settings || {};
+      state.settings = {
+        dailyLimit:
+          Number.isInteger(cloudSettings.dailyLimit) && cloudSettings.dailyLimit >= 1
+            ? cloudSettings.dailyLimit
+            : localSettingsBeforeSync.dailyLimit || 15,
+        targetLang: cloudSettings.targetLang || localSettingsBeforeSync.targetLang || "tr",
+        geminiApiKey: cloudSettings.geminiApiKey || localSettingsBeforeSync.geminiApiKey || ""
+      };
+      if (!cloudSettings.geminiApiKey && localSettingsBeforeSync.geminiApiKey) {
+        shouldPushToCloud = true;
+      }
 
-      // If an older cloud session wasn't marked randomPicked, rebalance unstudied words randomly
+      syncSettingsInputs();
+
       const needsRandomMigration = !cloudData.dailySession?.randomPicked;
 
       if (cloudData.dailySession?.date === getLocalDateStr(0)) {
         state.dailySession = {
+          ...createEmptyDailySession(getLocalDateStr(0)),
           ...cloudData.dailySession,
           randomPicked: true,
-          stepOrders: cloudData.dailySession.stepOrders || { 2: [], 3: [], 4: [] }
+          stepOrders: cloudData.dailySession.stepOrders || { 2: [], 3: [], 4: [] },
+          readingPassage: cloudData.dailySession.readingPassage || null
         };
         state.writeResults = cloudData.writeResults || {};
         state.satResults = cloudData.satResults || {};
       } else {
-        state.dailySession = {
-          date: getLocalDateStr(0),
-          checkedSignature: "",
-          randomPicked: true,
-          items: [],
-          stepOrders: { 2: [], 3: [], 4: [] }
-        };
+        state.dailySession = createEmptyDailySession(getLocalDateStr(0));
         state.writeResults = {};
         state.satResults = {};
       }
 
       state.currentIndex = 0;
       state.isFlipped = false;
+      state.selectedReadingWordId = null;
 
       syncDailySession({ rebalanceNew: needsRandomMigration });
       renderAll();
-      setAuthStatus(created ? "New cloud profile created." : "Cloud data loaded.");
+      setAuthStatus(
+        shouldPushToCloud
+          ? "Local files merged & synced to cloud."
+          : created
+          ? "New cloud profile created."
+          : "Cloud data loaded."
+      );
     } finally {
       isSyncingFromCloud = false;
     }
 
-    // Persist migrated random session if needed
-    if (cloudData && !cloudData.dailySession?.randomPicked) {
+    if (shouldPushToCloud || !cloudData.dailySession?.randomPicked) {
       saveUserData(user.uid);
     }
+  }
+});
+
+// Handle redirect sign-in results on mobile browsers
+getRedirectResult(auth).catch((error) => {
+  if (error) {
+    console.error("Redirect sign-in error:", error);
+    setAuthStatus(`Sign-in error: ${error.message}`, true);
   }
 });
 
@@ -316,6 +468,108 @@ function formatDueLabel(dueDate) {
   return `Next review: in ${diffDays} days (${dueDate})`;
 }
 
+// ---------- Multi-Language Helpers & Pronunciation ----------
+function loadSpeechVoices() {
+  if (!("speechSynthesis" in window)) return;
+  availableVoices = window.speechSynthesis.getVoices() || [];
+}
+
+if ("speechSynthesis" in window) {
+  loadSpeechVoices();
+  window.speechSynthesis.onvoiceschanged = loadSpeechVoices;
+}
+
+function detectScriptLanguage(text) {
+  const s = String(text || "");
+  if (/[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/.test(s)) return "ko";
+  if (/[\u3040-\u309F\u30A0-\u30FF]/.test(s)) return "ja";
+  if (/[\u4E00-\u9FFF]/.test(s)) return "zh";
+  if (/[\u0600-\u06FF]/.test(s)) return "ar";
+  if (/[\u0400-\u04FF]/.test(s)) return "ru";
+  if (/[\u0370-\u03FF]/.test(s)) return "el";
+  if (/[\u0900-\u097F]/.test(s)) return "hi";
+  if (/[ğĞşŞıİ]/.test(s)) return "tr";
+  return null;
+}
+
+function resolveWordLang(wordText, fileLang = "en") {
+  const scriptLang = detectScriptLanguage(wordText);
+  if (scriptLang) return scriptLang;
+  if (fileLang && fileLang !== "auto" && LANGUAGES[fileLang]) return fileLang;
+  return "en";
+}
+
+function getLangName(code) {
+  return LANGUAGES[code]?.name || "English";
+}
+
+function getLangBcp47(code) {
+  return LANGUAGES[code]?.bcp47 || "en-US";
+}
+
+function getDominantActiveLanguage(words) {
+  if (!words.length) return "en";
+  const counts = {};
+  for (const w of words) {
+    const code = resolveWordLang(w.word, w.fileLang);
+    counts[code] = (counts[code] || 0) + 1;
+  }
+  return Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0] || "en";
+}
+
+function showVoiceToast(message) {
+  if (!voiceToastEl) return;
+  voiceToastEl.textContent = message;
+  voiceToastEl.classList.remove("hidden");
+  clearTimeout(voiceToastTimer);
+  voiceToastTimer = setTimeout(() => {
+    voiceToastEl.classList.add("hidden");
+  }, 5000);
+}
+
+function findBestVoice(langCode) {
+  if (!availableVoices.length) loadSpeechVoices();
+  const bcp47 = getLangBcp47(langCode).toLowerCase();
+  const base = langCode.toLowerCase();
+
+  const exactMatches = availableVoices.filter(
+    (v) => v.lang && v.lang.toLowerCase().replace("_", "-") === bcp47
+  );
+  const baseMatches = availableVoices.filter(
+    (v) => v.lang && v.lang.toLowerCase().replace("_", "-").startsWith(base + "-") || v.lang?.toLowerCase() === base
+  );
+
+  const pool = exactMatches.length ? exactMatches : baseMatches;
+  if (!pool.length) return null;
+
+  // Prefer natural/Google/Microsoft/Apple voices over novelty voices
+  const preferred = pool.find((v) => /google|natural|neural|samantha|yuna|alice|luca|monica|kyoko/i.test(v.name));
+  return preferred || pool[0];
+}
+
+function speakWord(wordText, fileLang = "en") {
+  if (!("speechSynthesis" in window)) {
+    showVoiceToast("Speech synthesis is not supported in this browser.");
+    return;
+  }
+
+  const langCode = resolveWordLang(wordText, fileLang);
+  const bcp47 = getLangBcp47(langCode);
+  const voice = findBestVoice(langCode);
+
+  window.speechSynthesis.cancel();
+  const utter = new SpeechSynthesisUtterance(wordText);
+  utter.lang = bcp47;
+  if (voice) {
+    utter.voice = voice;
+  } else if (availableVoices.length > 0 && langCode !== "en") {
+    showVoiceToast(
+      `No native ${getLangName(langCode)} voice found on this device. Install the ${getLangName(langCode)} speech pack in your system settings for clearer pronunciation.`
+    );
+  }
+  window.speechSynthesis.speak(utter);
+}
+
 // ---------- SRS Data Model & Scheduling ----------
 function ensureSrs(word) {
   if (!word.srs || typeof word.srs !== "object") {
@@ -323,7 +577,7 @@ function ensureSrs(word) {
       dueDate: null,
       lastStudiedDate: null,
       difficulty: null, // "easy" | "medium" | "hard" | null
-      mistakeOnDate: null, // "YYYY-MM-DD" of most recent mistake
+      mistakeOnDate: null,
       isMistakeReview: false,
       writeAttempts: 0,
       writeCorrect: 0,
@@ -348,14 +602,12 @@ function updateWordSchedule(word, { forceMistakeToday = false } = {}) {
     return;
   }
 
-  // Rule: If user got the word wrong today in Step 3 or Step 4, ALWAYS show tomorrow regardless of difficulty level
   if (srs.mistakeOnDate === today) {
     srs.isMistakeReview = true;
     srs.dueDate = tomorrow;
     return;
   }
 
-  // No mistake today -> schedule according to difficulty rating (Easy: 5d, Medium: 3d, Hard: 1d)
   srs.isMistakeReview = false;
   const days = DIFFICULTY_DAYS[srs.difficulty] || 3;
   srs.dueDate = getLocalDateStr(days);
@@ -368,6 +620,7 @@ function init() {
     const parsed = saved ? JSON.parse(saved) : [];
     state.files = Array.isArray(parsed) ? parsed : [];
     state.files.forEach((f) => {
+      if (!f.lang) f.lang = "en";
       if (Array.isArray(f.words)) f.words.forEach(ensureSrs);
     });
   } catch (e) {
@@ -379,21 +632,28 @@ function init() {
     if (Number.isInteger(savedSettings.dailyLimit) && savedSettings.dailyLimit >= 1) {
       state.settings.dailyLimit = savedSettings.dailyLimit;
     }
+    if (savedSettings.targetLang && LANGUAGES[savedSettings.targetLang]) {
+      state.settings.targetLang = savedSettings.targetLang;
+    }
+    if (typeof savedSettings.geminiApiKey === "string") {
+      state.settings.geminiApiKey = savedSettings.geminiApiKey;
+    }
   } catch (e) {}
 
   try {
     const savedSession = JSON.parse(localStorage.getItem(SESSION_KEY) || "null");
     if (savedSession && savedSession.date === getLocalDateStr(0) && Array.isArray(savedSession.items)) {
       state.dailySession = {
+        ...createEmptyDailySession(getLocalDateStr(0)),
         ...savedSession,
         randomPicked: Boolean(savedSession.randomPicked),
-        stepOrders: savedSession.stepOrders || { 2: [], 3: [], 4: [] }
+        stepOrders: savedSession.stepOrders || { 2: [], 3: [], 4: [] },
+        readingPassage: savedSession.readingPassage || null
       };
     }
   } catch (e) {}
 
-  if (dailyLimitInput) dailyLimitInput.value = state.settings.dailyLimit;
-
+  syncSettingsInputs();
   bindEvents();
   syncDailySession({ rebalanceNew: !state.dailySession.randomPicked });
   renderAll();
@@ -409,7 +669,6 @@ function saveState() {
     setUploadStatus("File loaded, but browser storage is full. Remove unused files to save.", true);
   }
 
-  // Sync progress to Firestore if a user is signed in
   if (currentUser && !isSyncingFromCloud) {
     saveUserData(currentUser.uid);
   }
@@ -423,14 +682,29 @@ function findWordRef(fileId, wordId) {
 function getAllCheckedFileWords() {
   return state.files
     .filter((f) => f && f.checked && Array.isArray(f.words))
-    .flatMap((f) => f.words.map((w) => ({ ...w, srs: ensureSrs(w), fileName: f.name, fileId: f.id })));
+    .flatMap((f) =>
+      f.words.map((w) => ({
+        ...w,
+        srs: ensureSrs(w),
+        fileName: f.name,
+        fileId: f.id,
+        fileLang: f.lang || "en"
+      }))
+    );
 }
 
-// ---------- Daily Queue Builder (Global Random Word Picking + Independent Step 2/3/4 Randomization) ----------
+// ---------- Daily Queue Builder ----------
 function getCheckedSignature() {
   return state.files
     .filter((f) => f && f.checked)
     .map((f) => f.id)
+    .sort()
+    .join("|");
+}
+
+function getDailyWordIdsSignature(items = state.dailySession.items || []) {
+  return items
+    .map((it) => `${it.fileId}::${it.wordId}`)
     .sort()
     .join("|");
 }
@@ -465,25 +739,18 @@ function syncDailySession({ forceReshuffle = false, rebalanceNew = false } = {})
   const filesChanged = state.dailySession.checkedSignature !== checkedSig;
 
   if (isNewDay) {
-    state.dailySession = {
-      date: today,
-      checkedSignature: checkedSig,
-      randomPicked: true,
-      items: [],
-      stepOrders: { 2: [], 3: [], 4: [] }
-    };
+    state.dailySession = createEmptyDailySession(today);
+    state.dailySession.checkedSignature = checkedSig;
     state.writeResults = {};
     state.satResults = {};
+    state.selectedReadingWordId = null;
   }
 
-  // 1. Keep valid items from currently checked files
   let existingItems = (state.dailySession.items || []).filter((item) => {
     if (!checkedFileIds.has(item.fileId)) return false;
     return Boolean(findWordRef(item.fileId, item.wordId));
   });
 
-  // When checked files change (including any newly uploaded PDF) or rebalancing is requested,
-  // drop unstudied "new" items so daily words are randomly picked across ALL checked files
   if (filesChanged || rebalanceNew) {
     existingItems = existingItems.filter((item) => {
       if (item.source !== "new") return true;
@@ -495,7 +762,6 @@ function syncDailySession({ forceReshuffle = false, rebalanceNew = false } = {})
 
   const inSessionKeys = new Set(existingItems.map((it) => `${it.fileId}::${it.wordId}`));
 
-  // 2. Collect ALL due words, previous-day mistakes, and unstudied words from ALL checked files
   const dueToAdd = [];
   const newCandidates = [];
 
@@ -522,7 +788,6 @@ function syncDailySession({ forceReshuffle = false, rebalanceNew = false } = {})
     }
   }
 
-  // 3. Respect adjustable dailyLimit for new words (default 15), picking RANDOMLY across every checked PDF
   const limit = Math.max(1, Number(state.settings.dailyLimit) || 15);
   const currentNewItems = existingItems.filter((it) => it.source === "new");
 
@@ -542,11 +807,9 @@ function syncDailySession({ forceReshuffle = false, rebalanceNew = false } = {})
   const remainingNewSlots = Math.max(0, limit - existingItems.filter((it) => it.source === "new").length);
   const pickedNew = smartShuffleItems(newCandidates).slice(0, remainingNewSlots);
 
-  // Mix newly added due reviews and randomly picked new words together; Step 1 keeps this order fixed for today
   const newlyAdded = smartShuffleItems([...dueToAdd, ...pickedNew]);
   const combined = [...existingItems, ...newlyAdded];
 
-  // Steps 2, 3, and 4 each get their own completely independent random sequence
   const needsNewStepOrders =
     forceReshuffle ||
     isNewDay ||
@@ -564,7 +827,8 @@ function syncDailySession({ forceReshuffle = false, rebalanceNew = false } = {})
     checkedSignature: checkedSig,
     randomPicked: true,
     items: combined,
-    stepOrders
+    stepOrders,
+    readingPassage: isNewDay ? null : state.dailySession.readingPassage || null
   };
 
   if (state.currentIndex >= combined.length) {
@@ -574,7 +838,6 @@ function syncDailySession({ forceReshuffle = false, rebalanceNew = false } = {})
   saveState();
 }
 
-// Randomly shuffles items while preventing consecutive words that start with the same letter
 function smartShuffleItems(items) {
   const pool = shuffleArray(items);
   const result = [];
@@ -596,10 +859,9 @@ function smartShuffleItems(items) {
   return result;
 }
 
-// Returns today's active words in the order for the given step (Step 1 fixed; Steps 2, 3, 4 independently randomized)
 function getActiveWords(step = state.currentStep) {
   const sourceList =
-    step === 1
+    step === 1 || step === 5
       ? state.dailySession.items || []
       : state.dailySession.stepOrders?.[step] || state.dailySession.items || [];
 
@@ -613,6 +875,7 @@ function getActiveWords(step = state.currentStep) {
         srs: ensureSrs(word),
         fileName: file.name,
         fileId: file.id,
+        fileLang: file.lang || "en",
         queueSource: item.source
       });
     }
@@ -711,6 +974,12 @@ function bindEvents() {
     setStatus("Independently reshuffled Steps 2, 3, and 4 (Step 1 stays fixed).");
   });
 
+  targetLangSelect?.addEventListener("change", () => {
+    state.settings.targetLang = targetLangSelect.value || "tr";
+    saveState();
+    renderStudyStage();
+  });
+
   enrichBtn?.addEventListener("click", () => {
     if (state.isEnriching) {
       state.stopEnrichRequested = true;
@@ -729,6 +998,38 @@ function bindEvents() {
     }
   });
 
+  toggleApiKeyBtn?.addEventListener("click", () => {
+    if (!geminiApiKeyInput) return;
+    const isHidden = geminiApiKeyInput.type === "password";
+    geminiApiKeyInput.type = isHidden ? "text" : "password";
+    toggleApiKeyBtn.textContent = isHidden ? "Hide" : "Show";
+  });
+
+  const saveGeminiKey = () => {
+    const key = (geminiApiKeyInput?.value || "").trim();
+    state.settings.geminiApiKey = key;
+    saveState();
+    if (key) {
+      setApiKeyStatus(currentUser ? "API key saved & synced." : "API key saved locally.");
+    } else {
+      setApiKeyStatus("API key cleared.");
+    }
+    if (state.currentStep === 5) renderStudyStage();
+  };
+
+  saveApiKeyBtn?.addEventListener("click", saveGeminiKey);
+  geminiApiKeyInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") saveGeminiKey();
+  });
+
+  clearApiKeyBtn?.addEventListener("click", () => {
+    if (geminiApiKeyInput) geminiApiKeyInput.value = "";
+    state.settings.geminiApiKey = "";
+    saveState();
+    setApiKeyStatus("API key removed.");
+    if (state.currentStep === 5) renderStudyStage();
+  });
+
   stepTabs.forEach((tab) => {
     tab.addEventListener("click", () => {
       switchStep(Number(tab.dataset.step));
@@ -737,15 +1038,15 @@ function bindEvents() {
 
   document.addEventListener("keydown", (e) => {
     const tag = document.activeElement?.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
     if (state.currentStep === 2 && e.code === "Space") {
       e.preventDefault();
       state.isFlipped = !state.isFlipped;
       renderStudyStage();
-    } else if (e.key === "ArrowRight") {
+    } else if (state.currentStep < 5 && e.key === "ArrowRight") {
       nextCard();
-    } else if (e.key === "ArrowLeft") {
+    } else if (state.currentStep < 5 && e.key === "ArrowLeft") {
       prevCard();
     }
   });
@@ -773,6 +1074,7 @@ function loadSampleDeck() {
   const demoFile = {
     id: "demo-" + Date.now(),
     name: "Sample_SAT_Words.pdf",
+    lang: "en",
     checked: true,
     words: [
       {
@@ -845,9 +1147,10 @@ function loadSampleDeck() {
   setUploadStatus("Loaded Sample SAT File (5 words).");
 }
 
-// ---------- Column-Aware PDF & TXT Parsing ("Words" left, "Meanings" right) ----------
+// ---------- Column-Aware Unicode-Safe PDF & TXT Parsing ----------
 async function processUploadedFiles(uploadedFiles) {
   let addedAny = false;
+  const selectedLang = uploadLangSelect?.value || "en";
 
   for (const file of uploadedFiles) {
     try {
@@ -867,9 +1170,17 @@ async function processUploadedFiles(uploadedFiles) {
         continue;
       }
 
+      // If upload language is "auto", try detecting a non-Latin script from the first few words
+      let fileLang = selectedLang;
+      if (fileLang === "auto") {
+        const sample = words.slice(0, 10).map((w) => w.word).join(" ");
+        fileLang = detectScriptLanguage(sample) || "auto";
+      }
+
       state.files.push({
         id: "file-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
         name: file.name,
+        lang: fileLang,
         checked: true,
         words
       });
@@ -982,14 +1293,13 @@ async function extractWordsFromPDF(file) {
 
   const medianFontSize = computeMedian(allFontSizes) || 12;
 
-  // 1. Primary detection: look for explicit "Words" (left) and "Meanings" (right) column titles
   let headerLineIndex = -1;
   let headerSplitX = null;
 
   for (let i = 0; i < allVisualLines.length; i++) {
     const chunks = allVisualLines[i].chunks;
     const wordsChunk = chunks.find((c) => /^words?:?$/i.test(c.text.trim()));
-    const meaningsChunk = chunks.find((c) => /^meanings?:?$/i.test(c.text.trim()));
+    const meaningsChunk = chunks.find((c) => /^(?:meanings?|definitions?|translations?):?$/i.test(c.text.trim()));
 
     if (wordsChunk && meaningsChunk && meaningsChunk.x > wordsChunk.x) {
       headerLineIndex = i;
@@ -1007,7 +1317,6 @@ async function extractWordsFromPDF(file) {
     if (headerColumnWords.length) return headerColumnWords;
   }
 
-  // 2. Fallback detection: infer 2-column split from horizontal gaps
   const candidateDefXs = [];
 
   for (const line of allVisualLines) {
@@ -1121,10 +1430,10 @@ function parseVocabularyText(rawText) {
 
   const rawEntries = [];
   const delimiterRegex =
-    /^(?:\d+[\.\)]\s*|[•\-*]\s*)?([A-Za-z][A-Za-z' -]{0,40}?(?:\s*\([a-zA-Z.,\/\s]{1,12}\))?)\s*(?:[:\-–—]|\t|\s{2,})\s*(.+)$/;
+    /^(?:\d+[\.\)]\s*|[•\-*]\s*)?([\p{L}\p{M}][\p{L}\p{M}\p{N}'’ -]{0,48}?(?:\s*\([\p{L}.,\/\s]{1,12}\))?)\s*(?:[:\-–—]|\t|\s{2,})\s*(.+)$/u;
 
   for (const line of lines) {
-    if (/^words?\s+(?:meanings?|definitions?)$/i.test(line)) continue;
+    if (/^words?\s+(?:meanings?|definitions?|translations?)$/i.test(line)) continue;
     const match = line.match(delimiterRegex);
     if (match) {
       rawEntries.push({ rawWord: match[1].trim(), definition: match[2].trim() });
@@ -1145,10 +1454,10 @@ function finalizeParsedEntries(rawEntries) {
     const { word, pos } = splitWordAndPos(entry.rawWord || "");
     const definition = (entry.definition || "").replace(/\s+/g, " ").trim();
 
-    if (!word || definition.length < 2) continue;
-    if (word.split(/\s+/).length > 5) continue;
+    if (!word || definition.length < 1) continue;
+    if (word.split(/\s+/).length > 6) continue;
 
-    const key = word.toLowerCase();
+    const key = word.normalize("NFC").toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
 
@@ -1172,7 +1481,7 @@ function finalizeParsedEntries(rawEntries) {
 
 function splitWordAndPos(rawWord) {
   const cleaned = rawWord.replace(/^(?:\d+[\.\)]\s*|[•\-*]\s*)/, "").replace(/\s+/g, " ").trim();
-  const match = cleaned.match(/^(.*?)\s*\(([a-zA-Z.,\/\s]{1,12})\)\s*$/);
+  const match = cleaned.match(/^(.*?)\s*\(([\p{L}.,\/\s]{1,12})\)\s*$/u);
   if (match && match[1].trim()) {
     return {
       word: match[1].trim(),
@@ -1186,7 +1495,7 @@ function appendContinuationText(existing, addition) {
   if (!existing) return addition.trim();
   const left = existing.trim();
   const right = addition.trim();
-  if (/[A-Za-z]-$/.test(left) && /^[a-z]/.test(right)) {
+  if (/[\p{L}]-$/u.test(left) && /^[\p{Ll}]/u.test(right)) {
     return left.slice(0, -1) + right;
   }
   return `${left} ${right}`;
@@ -1207,7 +1516,7 @@ function computeMedian(nums) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-// ---------- Google Translate (Turkish) + Free Dictionary + Contextual Example Builder ----------
+// ---------- Translation (Multi-Language) + Free Dictionary (English) ----------
 function normalizePos(pos = "") {
   const key = String(pos || "").toLowerCase().replace(/\./g, "").trim();
   const map = {
@@ -1224,9 +1533,13 @@ function normalizePos(pos = "") {
   return map[key] || "";
 }
 
-async function fetchGoogleTranslateTurkish(word, pos = "") {
+async function fetchGoogleTranslate(word, pos = "", sourceLang = "auto", targetLang = "tr") {
+  const sl = sourceLang && sourceLang !== "auto" ? sourceLang : "auto";
+  const tl = targetLang || "tr";
+  const effectiveTl = sl === tl ? (tl === "en" ? "tr" : "en") : tl;
+
   const url =
-    "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=tr&dt=t&dt=bd&q=" +
+    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(effectiveTl)}&dt=t&dt=bd&dt=rm&q=` +
     encodeURIComponent(word);
 
   const res = await fetch(url);
@@ -1237,6 +1550,17 @@ async function fetchGoogleTranslateTurkish(word, pos = "") {
   const data = await res.json();
   const desiredPos = normalizePos(pos);
 
+  let translation = "";
+  let romanization = "";
+
+  // Extract source romanization (helpful for Korean, Japanese, Arabic, Russian, etc.)
+  if (Array.isArray(data[0])) {
+    const rmSeg = data[0].find((seg) => Array.isArray(seg) && typeof seg[3] === "string" && seg[3].trim());
+    if (rmSeg) {
+      romanization = rmSeg[3].trim();
+    }
+  }
+
   if (Array.isArray(data[1]) && data[1].length) {
     let matchedGroup = desiredPos
       ? data[1].find((group) => String(group[0] || "").toLowerCase() === desiredPos)
@@ -1245,25 +1569,23 @@ async function fetchGoogleTranslateTurkish(word, pos = "") {
     if (!matchedGroup) matchedGroup = data[1][0];
 
     if (matchedGroup && Array.isArray(matchedGroup[1]) && matchedGroup[1].length) {
-      return matchedGroup[1].slice(0, 3).join(", ");
+      translation = matchedGroup[1].slice(0, 3).join(", ");
     }
   }
 
-  if (Array.isArray(data[0])) {
-    const primary = data[0]
-      .map((seg) => (Array.isArray(seg) ? seg[0] : ""))
+  if (!translation && Array.isArray(data[0])) {
+    translation = data[0]
+      .map((seg) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
       .join("")
       .trim();
-    if (primary) return primary;
   }
 
-  return "";
+  return { translation, romanization };
 }
 
-// Pick the most context-rich example sentence from Free Dictionary API results
 function pickBestDictionaryExample(entry, word, pos) {
   const desiredPos = normalizePos(pos);
-  const wordRegex = new RegExp(`\\b${escapeRegex(word)}\\w*\\b`, "i");
+  const wordRegex = buildWordMatchRegex(word, "en");
   const candidates = [];
 
   for (const meaning of entry?.meanings || []) {
@@ -1274,8 +1596,6 @@ function pickBestDictionaryExample(entry, word, pos) {
       if (!def.example) continue;
       const ex = def.example.trim();
       const wordCount = ex.split(/\s+/).length;
-
-      // Skip very short fragments that don't give real context
       if (wordCount < 6) continue;
 
       let score = Math.min(wordCount, 24);
@@ -1293,32 +1613,31 @@ function pickBestDictionaryExample(entry, word, pos) {
   return candidates[0].text;
 }
 
-// Build a natural, context-clue sentence when the dictionary has no strong example
-function buildContextualExample(word, pos, definition) {
-  const normPos = normalizePos(pos);
+function buildContextualExample(word, pos, definition, langCode = "en") {
   const cleanDef = String(definition || "")
     .replace(/\.$/, "")
-    .replace(/^(to\s+|a\s+|an\s+|the\s+)/i, "")
     .trim();
 
-  const lowerDef = cleanDef ? cleanDef[0].toLowerCase() + cleanDef.slice(1) : "";
+  if (langCode !== "en") {
+    return `${word} — ${cleanDef}.`;
+  }
+
+  const normPos = normalizePos(pos);
+  const trimmedDef = cleanDef.replace(/^(to\s+|a\s+|an\s+|the\s+)/i, "").trim();
+  const lowerDef = trimmedDef ? trimmedDef[0].toLowerCase() + trimmedDef.slice(1) : "";
 
   if (normPos === "noun") {
     return `Recent studies often highlight the ${word} observed in this field, pointing directly to ${lowerDef} as a defining factor.`;
   }
-
   if (normPos === "verb") {
     return `Under mounting pressure, the committee had to ${word}—in effect, to ${lowerDef}—before the final deadline arrived.`;
   }
-
   if (normPos === "adjective") {
     return `Observers described the outcome as notably ${word}, reflecting a pattern that was clearly ${lowerDef}.`;
   }
-
   if (normPos === "adverb") {
     return `She responded ${word} throughout the debate, acting in a way that was unmistakably ${lowerDef}.`;
   }
-
   return `Researchers analyzing the case emphasized the role of ${word}, noting how ${lowerDef} shaped the final result.`;
 }
 
@@ -1329,9 +1648,10 @@ async function enrichSelectedWords({ scope = "today", singleTarget = null } = {}
     targets.push(singleTarget);
   } else if (scope === "today") {
     for (const item of state.dailySession.items || []) {
-      const ref = findWordRef(item.fileId, item.wordId);
+      const file = state.files.find((f) => f.id === item.fileId);
+      const ref = file?.words.find((w) => w.id === item.wordId);
       if (ref && (!ref.ipa || !ref.turkish || !ref.example || !ref.satPassage)) {
-        targets.push(ref);
+        targets.push({ ref, fileLang: file.lang || "en" });
       }
     }
   } else {
@@ -1340,7 +1660,7 @@ async function enrichSelectedWords({ scope = "today", singleTarget = null } = {}
       .forEach((f) => {
         f.words.forEach((w) => {
           if (!w.ipa || !w.turkish || !w.example || !w.satPassage) {
-            targets.push(w);
+            targets.push({ ref: w, fileLang: f.lang || "en" });
           }
         });
       });
@@ -1361,7 +1681,7 @@ async function enrichSelectedWords({ scope = "today", singleTarget = null } = {}
   if (enrichAllBtn) enrichAllBtn.disabled = true;
 
   try {
-    await enrichWithGoogleTranslateAndDictionary(targets);
+    await enrichWithTranslateAndDictionary(targets);
 
     saveState();
     renderStudyStage();
@@ -1382,83 +1702,350 @@ async function enrichSelectedWords({ scope = "today", singleTarget = null } = {}
   }
 }
 
-async function enrichWithGoogleTranslateAndDictionary(words) {
-  for (let i = 0; i < words.length; i++) {
-    if (state.stopEnrichRequested) break;
-    const w = words[i];
-    setStatus(`Translating & fetching context (${i + 1}/${words.length}): ${w.word}`);
+async function enrichWithTranslateAndDictionary(targetEntries) {
+  const targetLang = state.settings.targetLang || "tr";
 
-    if (!w.turkish) {
+  for (let i = 0; i < targetEntries.length; i++) {
+    if (state.stopEnrichRequested) break;
+    const { ref: w, fileLang } = targetEntries[i];
+    const wordLang = resolveWordLang(w.word, fileLang);
+
+    setStatus(`Translating & fetching context (${i + 1}/${targetEntries.length}): ${w.word}`);
+
+    if (!w.turkish || (!w.ipa && wordLang !== "en")) {
       try {
-        w.turkish = await fetchGoogleTranslateTurkish(w.word, w.pos);
+        const { translation, romanization } = await fetchGoogleTranslate(
+          w.word,
+          w.pos,
+          fileLang === "auto" ? "auto" : wordLang,
+          targetLang
+        );
+        if (!w.turkish && translation) w.turkish = translation;
+        if (!w.ipa && romanization && romanization.toLowerCase() !== w.word.toLowerCase()) {
+          w.ipa = romanization;
+        }
       } catch (err) {
         console.warn(`Google Translate failed for "${w.word}":`, err);
       }
     }
 
-    const lookupCandidates = [w.word];
-    if (w.word.includes(" ")) lookupCandidates.push(w.word.split(/\s+/)[0]);
+    // Only call the English Free Dictionary API for English words
+    if (wordLang === "en") {
+      const lookupCandidates = [w.word];
+      if (w.word.includes(" ")) lookupCandidates.push(w.word.split(/\s+/)[0]);
 
-    for (const candidate of lookupCandidates) {
-      if (w.ipa && w.example) break;
-      try {
-        const dictRes = await fetch(
-          `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(candidate)}`
-        );
-        if (dictRes.ok) {
-          const dictData = await dictRes.json();
-          const entry = dictData[0];
+      for (const candidate of lookupCandidates) {
+        if (w.ipa && w.example) break;
+        try {
+          const dictRes = await fetch(
+            `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(candidate)}`
+          );
+          if (dictRes.ok) {
+            const dictData = await dictRes.json();
+            const entry = dictData[0];
 
-          if (!w.ipa) {
-            w.ipa =
-              entry?.phonetic ||
-              entry?.phonetics?.find((p) => p.text)?.text ||
-              "";
-          }
+            if (!w.ipa) {
+              w.ipa =
+                entry?.phonetic ||
+                entry?.phonetics?.find((p) => p.text)?.text ||
+                "";
+            }
 
-          if (!w.example) {
-            const bestExample = pickBestDictionaryExample(entry, w.word, w.pos);
-            if (bestExample) {
-              w.example = bestExample;
+            if (!w.example) {
+              const bestExample = pickBestDictionaryExample(entry, w.word, w.pos);
+              if (bestExample) {
+                w.example = bestExample;
+              }
             }
           }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
+
+      if (!w.ipa) w.ipa = `/${w.word}/`;
     }
 
-    if (!w.ipa) w.ipa = `/${w.word}/`;
-
     if (!w.example) {
-      w.example = buildContextualExample(w.word, w.pos, w.definition);
+      w.example = buildContextualExample(w.word, w.pos, w.definition, wordLang);
     }
 
     if (!w.satPassage) {
-      const wordRegex = new RegExp(`\\b${escapeRegex(w.word)}\\w*\\b`, "i");
+      const wordRegex = buildWordMatchRegex(w.word, wordLang);
       if (wordRegex.test(w.example)) {
         w.satPassage = w.example.replace(wordRegex, "______");
       } else {
-        w.satPassage = `Critics noted that the phenomenon—best described as ${w.definition
-          .replace(/\.$/, "")
-          .toLowerCase()}—was best captured by the word ______.`;
+        w.satPassage = `Considering the context (${w.definition.replace(/\.$/, "")}), the most accurate word to complete the thought is ______.`;
       }
     }
 
     saveState();
-    if (i === 0 || (i + 1) % 3 === 0 || words.length === 1) {
+    if (i === 0 || (i + 1) % 3 === 0 || targetEntries.length === 1) {
       renderStudyStage();
     }
 
-    if (words.length > 1 && i < words.length - 1) {
+    if (targetEntries.length > 1 && i < targetEntries.length - 1) {
       await sleep(300);
     }
   }
 }
 
-// ---------- Sidebar Rendering (Files + Progress Stats) ----------
+// ---------- Step 5: Gemini AI 800+ Word Reading Passage Generator ----------
+function buildReadingPrompt(words, style, topic, langCode) {
+  const langName = getLangName(langCode);
+  const wordLines = words
+    .map(
+      (w, idx) =>
+        `${idx + 1}. "${w.word}"${w.pos ? ` (${w.pos})` : ""} — meaning: ${w.definition}`
+    )
+    .join("\n");
+
+  const styleInstruction =
+    style === "sat"
+      ? "Write an authoritative, cohesive SAT-style academic reading passage (blending scientific inquiry, historical context, or analytical argument) with crisp reasoning and strong context clues around every vocabulary word."
+      : "Write an engaging, publication-quality scientific article (such as an article from Nature, Scientific American, or an academic journal on astrophysics, neuroscience, ecology, genetics, geology, or materials science) with rich explanations and natural context clues.";
+
+  const topicInstruction = topic
+    ? `Focus the passage specifically on this topic: ${topic}.`
+    : "Choose a compelling scientific or analytical subject that allows all of the target words to fit smoothly and logically.";
+
+  return `You are an expert academic writer and vocabulary educator.
+Write a single cohesive reading passage in ${langName}.
+
+REQUIREMENTS:
+1. LENGTH: The passage MUST be between 850 and 1,050 words long (strictly at least 800 words).
+2. STYLE: ${styleInstruction}
+3. TOPIC: ${topicInstruction}
+4. VOCABULARY INTEGRATION: Naturally incorporate EVERY word from the list below 2 to 3 times each across different paragraphs. Use the exact word (or natural grammatical inflections if needed) in contexts that accurately match its given meaning. Do not cluster all target words into one paragraph—spread them evenly through the text.
+5. FORMATTING:
+   - First line MUST be: TITLE: <Your Compelling Title>
+   - Follow with a blank line and 6 to 8 well-developed paragraphs of pure prose.
+   - Do NOT bold, italicize, underline, quote, or add asterisks around the vocabulary words.
+   - Do NOT include bullet points, vocabulary lists, word counts, or any intro/outro notes.
+
+TARGET VOCABULARY LIST (${words.length} words):
+${wordLines}`;
+}
+
+async function callGeminiApi(prompt, apiKey) {
+  let lastError = "Could not reach Gemini API.";
+
+  for (const model of GEMINI_FREE_MODELS) {
+    try {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+        apiKey
+      )}`;
+
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: {
+            maxOutputTokens: 4096
+          }
+        })
+      });
+
+      const payload = await res.json().catch(() => ({}));
+
+      if (!res.ok) {
+        const msg = payload?.error?.message || `HTTP ${res.status}`;
+        lastError = `${model}: ${msg}`;
+        // If invalid API key, fail immediately instead of retrying other models
+        if (res.status === 400 && /api key|invalid/i.test(msg)) {
+          throw new Error("Invalid Gemini API key. Double-check your key in Section 5.");
+        }
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(`API key rejected (${msg}).`);
+        }
+        // For 404 (model unavailable) or 429 (quota/rate limit), try next free model
+        continue;
+      }
+
+      const text = (payload?.candidates?.[0]?.content?.parts || [])
+        .map((p) => p.text || "")
+        .join("")
+        .trim();
+
+      if (text) {
+        return { text, model };
+      }
+      lastError = `${model} returned an empty response.`;
+    } catch (err) {
+      if (/Invalid Gemini API key|API key rejected/i.test(err.message)) {
+        throw err;
+      }
+      lastError = err.message || lastError;
+    }
+  }
+
+  throw new Error(lastError);
+}
+
+function parseGeneratedReading(rawText, fallbackTitle) {
+  const cleaned = String(rawText || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\*\*(.*?)\*\*/g, "$1")
+    .replace(/__(.*?)__/g, "$1")
+    .trim();
+
+  const lines = cleaned.split("\n");
+  let title = fallbackTitle;
+  let bodyStartIdx = 0;
+
+  if (lines[0] && /^TITLE\s*:/i.test(lines[0])) {
+    title = lines[0].replace(/^TITLE\s*:/i, "").replace(/^#+\s*/, "").trim() || fallbackTitle;
+    bodyStartIdx = 1;
+  } else if (lines[0] && /^#\s+/.test(lines[0])) {
+    title = lines[0].replace(/^#+\s*/, "").trim() || fallbackTitle;
+    bodyStartIdx = 1;
+  }
+
+  const bodyText = lines.slice(bodyStartIdx).join("\n").trim();
+  const paragraphs = bodyText
+    .split(/\n\s*\n+/)
+    .map((p) => p.replace(/\s+/g, " ").trim())
+    .filter((p) => p.length > 0);
+
+  return { title, paragraphs };
+}
+
+function countPassageWords(paragraphs, langCode = "en") {
+  const joined = paragraphs.join(" ").trim();
+  if (!joined) return 0;
+  // For Chinese / Japanese without spaces, count characters as approximate words
+  if (langCode === "zh" || langCode === "ja") {
+    return joined.replace(/\s+/g, "").length;
+  }
+  return joined.split(/\s+/).filter(Boolean).length;
+}
+
+async function generateReadingPassage() {
+  const apiKey = (state.settings.geminiApiKey || "").trim();
+  if (!apiKey) {
+    state.readingError = "Add your free Gemini API key in Section 5 of the sidebar first.";
+    renderStudyStage();
+    geminiApiKeyInput?.focus();
+    return;
+  }
+
+  const words = getActiveWords(5);
+  if (!words.length) return;
+
+  const langCode =
+    state.readingLangOverride && state.readingLangOverride !== "auto"
+      ? state.readingLangOverride
+      : getDominantActiveLanguage(words);
+
+  state.isGeneratingReading = true;
+  state.readingError = "";
+  state.selectedReadingWordId = null;
+  renderStudyStage();
+
+  try {
+    const prompt = buildReadingPrompt(words, state.readingStyle, state.readingTopic.trim(), langCode);
+    const { text, model } = await callGeminiApi(prompt, apiKey);
+    const fallbackTitle =
+      state.readingStyle === "sat" ? "Academic Reading Passage" : "Scientific Reading Passage";
+    const { title, paragraphs } = parseGeneratedReading(text, fallbackTitle);
+
+    if (!paragraphs.length) {
+      throw new Error("The AI returned an empty passage. Please try generating again.");
+    }
+
+    state.dailySession.readingPassage = {
+      title,
+      style: state.readingStyle,
+      topic: state.readingTopic.trim(),
+      language: langCode,
+      languageName: getLangName(langCode),
+      paragraphs,
+      wordCount: countPassageWords(paragraphs, langCode),
+      modelUsed: model,
+      generatedAt: new Date().toISOString(),
+      wordIdsSignature: getDailyWordIdsSignature()
+    };
+
+    saveState();
+  } catch (err) {
+    console.error("Reading generation failed:", err);
+    state.readingError = err.message || "Failed to generate passage.";
+  } finally {
+    state.isGeneratingReading = false;
+    renderStudyStage();
+  }
+}
+
+function analyzeAndHighlightPassage(paragraphs, words) {
+  const counts = {};
+  words.forEach((w) => {
+    counts[w.id] = 0;
+  });
+
+  // Sort longest words first so multi-word phrases match before shorter substrings
+  const sortedWords = [...words].sort((a, b) => b.word.length - a.word.length);
+
+  const matchers = sortedWords.map((w) => {
+    const langCode = resolveWordLang(w.word, w.fileLang);
+    return {
+      wordObj: w,
+      regex: buildWordMatchRegex(w.word, langCode, true)
+    };
+  });
+
+  const highlightedParagraphs = paragraphs.map((para) => {
+    // Collect non-overlapping match spans across all daily words
+    const spans = [];
+
+    for (const { wordObj, regex } of matchers) {
+      regex.lastIndex = 0;
+      let m;
+      while ((m = regex.exec(para)) !== null) {
+        const start = m.index;
+        const end = start + m[0].length;
+        const overlaps = spans.some((s) => !(end <= s.start || start >= s.end));
+        if (!overlaps) {
+          spans.push({ start, end, text: m[0], wordId: wordObj.id });
+          counts[wordObj.id] = (counts[wordObj.id] || 0) + 1;
+        }
+        if (m[0].length === 0) regex.lastIndex++;
+      }
+    }
+
+    spans.sort((a, b) => a.start - b.start);
+
+    let out = "";
+    let cursor = 0;
+    for (const span of spans) {
+      out += escapeHtml(para.slice(cursor, span.start));
+      const isSelected = state.selectedReadingWordId === span.wordId;
+      out += `<button type="button" class="reading-highlight${isSelected ? " active" : ""}" data-reading-word-id="${escapeHtml(
+        span.wordId
+      )}">${escapeHtml(span.text)}</button>`;
+      cursor = span.end;
+    }
+    out += escapeHtml(para.slice(cursor));
+    return out;
+  });
+
+  return { highlightedParagraphs, counts };
+}
+
+// ---------- Sidebar Rendering ----------
 function renderAll() {
   renderFileList();
   renderProgressStats();
   renderStudyStage();
+}
+
+function buildLanguageOptionsHtml(selectedCode) {
+  return Object.entries(LANGUAGES)
+    .map(
+      ([code, info]) =>
+        `<option value="${escapeHtml(code)}" ${code === selectedCode ? "selected" : ""}>${escapeHtml(
+          info.name
+        )}</option>`
+    )
+    .join("");
 }
 
 function renderFileList() {
@@ -1474,14 +2061,22 @@ function renderFileList() {
     .map(
       (file) => `
       <div class="file-item">
-        <label>
-          <input type="checkbox" data-file-id="${escapeHtml(file.id)}" ${file.checked ? "checked" : ""} />
-          <div class="file-meta">
-            <span class="file-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</span>
-            <span class="file-count">${file.words.length} total words</span>
-          </div>
-        </label>
-        <button class="delete-file-btn" data-delete-id="${escapeHtml(file.id)}" title="Remove file" type="button">✕</button>
+        <div class="file-item-top">
+          <label>
+            <input type="checkbox" data-file-id="${escapeHtml(file.id)}" ${file.checked ? "checked" : ""} />
+            <div class="file-meta">
+              <span class="file-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</span>
+              <span class="file-count">${file.words.length} total words</span>
+            </div>
+          </label>
+          <button class="delete-file-btn" data-delete-id="${escapeHtml(file.id)}" title="Remove file" type="button">✕</button>
+        </div>
+        <div class="file-lang-row">
+          <span class="file-lang-label">Pronunciation / Lang:</span>
+          <select class="file-lang-select" data-lang-file-id="${escapeHtml(file.id)}">
+            ${buildLanguageOptionsHtml(file.lang || "en")}
+          </select>
+        </div>
       </div>
     `
     )
@@ -1495,6 +2090,17 @@ function renderFileList() {
       state.currentIndex = 0;
       state.isFlipped = false;
       renderAll();
+    });
+  });
+
+  fileListEl.querySelectorAll(".file-lang-select").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const target = state.files.find((f) => f.id === sel.dataset.langFileId);
+      if (target) {
+        target.lang = sel.value || "en";
+        saveState();
+        renderStudyStage();
+      }
     });
   });
 
@@ -1555,7 +2161,7 @@ function nextCard() {
     state.currentIndex++;
     state.isFlipped = false;
     renderStudyStage();
-  } else if (state.currentStep < 4) {
+  } else if (state.currentStep < 5) {
     switchStep(state.currentStep + 1);
   }
 }
@@ -1580,9 +2186,14 @@ function renderCardMetaBar(w) {
     badgeText = "Scheduled Review";
   }
 
+  const langLabel = getLangName(resolveWordLang(w.word, w.fileLang));
+
   return `
     <div class="card-meta-bar">
-      <span class="queue-pill ${badgeClass}">${badgeText}</span>
+      <div class="card-meta-left">
+        <span class="queue-pill ${badgeClass}">${badgeText}</span>
+        <span class="lang-pill">${escapeHtml(langLabel)}</span>
+      </div>
       <span class="schedule-pill">${escapeHtml(formatDueLabel(w.srs.dueDate))}</span>
     </div>
   `;
@@ -1621,10 +2232,15 @@ function renderStudyStage() {
       studyStageEl.innerHTML = `
         <div class="study-card empty-state">
           <h3>No words selected</h3>
-          <p class="muted-text">Upload a PDF on the left (or click "Load Sample SAT File") and tick at least one file to start studying.</p>
+          <p class="muted-text">Upload a PDF or TXT list on the left (or click "Load Sample SAT File") and tick at least one file to start studying.</p>
         </div>
       `;
     }
+    return;
+  }
+
+  if (state.currentStep === 5) {
+    renderStep5(words);
     return;
   }
 
@@ -1641,13 +2257,16 @@ function renderStudyStage() {
   else if (state.currentStep === 4) renderStep4(wordObj, words, allCheckedWords);
 }
 
-// STEP 1: Introduce the word (Fixed order once today's random words are picked)
+// STEP 1: Introduce the word
 function renderStep1(w, total) {
-  const needsEnrich = !w.ipa || !w.turkish || !w.example;
-  const ipa = w.ipa || "(Click 'Fetch Translation & Details' below)";
-  const turkish = w.turkish || "Not translated yet — click the button above or 'Enrich Today's Words'";
+  const wordLang = resolveWordLang(w.word, w.fileLang);
+  const targetLangName = getLangName(state.settings.targetLang || "tr");
+  const needsEnrich = !w.turkish || !w.example || (wordLang === "en" && !w.ipa);
+  const ipaDisplay = w.ipa || (wordLang === "en" ? "(Click 'Fetch Translation & Details' below)" : "");
+  const translationText =
+    w.turkish || "Not translated yet — click the button above or 'Enrich Today's Words'";
   const example = w.example
-    ? highlightTargetWord(w.example, w.word)
+    ? highlightTargetWord(w.example, w.word, wordLang)
     : "No example sentence yet.";
 
   studyStageEl.innerHTML = `
@@ -1657,12 +2276,12 @@ function renderStep1(w, total) {
         <div class="word-title-row">
           <h2 class="word-title">${escapeHtml(w.word)}</h2>
           ${w.pos ? `<span class="pos-pill">(${escapeHtml(w.pos)})</span>` : ""}
-          <button id="speakBtn" class="speak-btn" title="Pronounce word" type="button">🔊</button>
+          <button id="speakBtn" class="speak-btn" title="Pronounce in ${escapeHtml(getLangName(wordLang))}" type="button">🔊</button>
         </div>
-        <div class="word-ipa">${escapeHtml(ipa)}</div>
+        ${ipaDisplay ? `<div class="word-ipa">${escapeHtml(ipaDisplay)}</div>` : ""}
         ${
           needsEnrich
-            ? `<button id="enrichSingleBtn" class="btn btn-secondary" style="margin-top:12px;" type="button">Fetch Turkish Translation &amp; Details</button>`
+            ? `<button id="enrichSingleBtn" class="btn btn-secondary" style="margin-top:12px;" type="button">Fetch Translation &amp; Details</button>`
             : ""
         }
       </div>
@@ -1673,8 +2292,8 @@ function renderStep1(w, total) {
       </div>
 
       <div class="card-section">
-        <div class="section-label">Turkish Translation</div>
-        <div class="turkish-text">${escapeHtml(turkish)}</div>
+        <div class="section-label">${escapeHtml(targetLangName)} Translation</div>
+        <div class="turkish-text">${escapeHtml(translationText)}</div>
       </div>
 
       <div class="card-section">
@@ -1686,19 +2305,23 @@ function renderStep1(w, total) {
     ${renderNavBar(total, "Proceed to Step 2: Flashcards →")}
   `;
 
-  document.getElementById("speakBtn")?.addEventListener("click", () => speakWord(w.word));
+  document.getElementById("speakBtn")?.addEventListener("click", () => speakWord(w.word, w.fileLang));
   document.getElementById("enrichSingleBtn")?.addEventListener("click", () => {
     const ref = findWordRef(w.fileId, w.id);
-    if (ref && !state.isEnriching) enrichSelectedWords({ singleTarget: ref });
+    if (ref && !state.isEnriching) {
+      enrichSelectedWords({ singleTarget: { ref, fileLang: w.fileLang } });
+    }
   });
   bindNavButtons();
 }
 
-// STEP 2: Flashcards + 3-Level Difficulty Rating (Independently randomized)
+// STEP 2: Flashcards + Pronunciation + Difficulty Rating
 function renderStep2(w, total) {
-  const turkish = w.turkish || "Not translated yet — click 'Enrich Today's Words'";
+  const wordLang = resolveWordLang(w.word, w.fileLang);
+  const targetLangName = getLangName(state.settings.targetLang || "tr");
+  const translationText = w.turkish || "Not translated yet — click 'Enrich Today's Words'";
   const example = w.example
-    ? highlightTargetWord(w.example, w.word)
+    ? highlightTargetWord(w.example, w.word, wordLang)
     : "No example sentence yet.";
 
   const today = getLocalDateStr(0);
@@ -1711,9 +2334,10 @@ function renderStep2(w, total) {
       <div class="flashcard ${state.isFlipped ? "is-flipped" : ""}">
         <div class="flashcard-face flashcard-front">
           <div class="section-label">Word</div>
-          <div class="word-title-row">
+          <div class="word-title-row" style="justify-content:center;">
             <h2 class="word-title">${escapeHtml(w.word)}</h2>
             ${w.pos ? `<span class="pos-pill">(${escapeHtml(w.pos)})</span>` : ""}
+            <button id="flashcardSpeakBtn" class="speak-btn" title="Pronounce in ${escapeHtml(getLangName(wordLang))}" type="button">🔊</button>
           </div>
           ${w.ipa ? `<div class="word-ipa">${escapeHtml(w.ipa)}</div>` : ""}
           <p class="flip-hint">Click card or press Space to flip</p>
@@ -1721,12 +2345,12 @@ function renderStep2(w, total) {
 
         <div class="flashcard-face flashcard-back">
           <div class="card-section">
-            <div class="section-label">English Meaning</div>
+            <div class="section-label">Meaning</div>
             <p class="definition-text">${escapeHtml(w.definition)}</p>
           </div>
           <div class="card-section">
-            <div class="section-label">Turkish Translation</div>
-            <div class="turkish-text">${escapeHtml(turkish)}</div>
+            <div class="section-label">${escapeHtml(targetLangName)} Translation</div>
+            <div class="turkish-text">${escapeHtml(translationText)}</div>
           </div>
           <div class="card-section">
             <div class="section-label">Example Sentence</div>
@@ -1767,6 +2391,11 @@ function renderStep2(w, total) {
     ${renderNavBar(total, "Proceed to Step 3: Write It →")}
   `;
 
+  document.getElementById("flashcardSpeakBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    speakWord(w.word, w.fileLang);
+  });
+
   document.getElementById("flashcardScene").addEventListener("click", () => {
     state.isFlipped = !state.isFlipped;
     renderStudyStage();
@@ -1788,8 +2417,12 @@ function renderStep2(w, total) {
   bindNavButtons();
 }
 
-// STEP 3: Manual Writing (Independently randomized; mistakes force tomorrow's review)
+// STEP 3: Manual Writing (Unicode-Safe)
 function renderStep3(w, total) {
+  const wordLang = resolveWordLang(w.word, w.fileLang);
+  const langName = getLangName(wordLang);
+  const targetLangName = getLangName(state.settings.targetLang || "tr");
+
   const ws = state.writeResults[w.id] || {
     answered: false,
     correct: false,
@@ -1799,14 +2432,17 @@ function renderStep3(w, total) {
 
   const maskedHint = w.word
     .split(" ")
-    .map((part) => part[0] + " " + "_ ".repeat(Math.max(0, part.length - 1)).trim())
+    .map((part) => {
+      const chars = Array.from(part);
+      return chars[0] + (chars.length > 1 ? " " + "_ ".repeat(chars.length - 1).trim() : "");
+    })
     .join("   ");
 
   studyStageEl.innerHTML = `
     ${renderCardMetaBar(w)}
     <article class="study-card">
       <div class="section-label">
-        Type the word matching this meaning ${w.pos ? `(${escapeHtml(w.pos)})` : ""}
+        Type the ${escapeHtml(langName)} word matching this meaning ${w.pos ? `(${escapeHtml(w.pos)})` : ""}
       </div>
       <p class="definition-text">${escapeHtml(w.definition)}</p>
 
@@ -1815,7 +2451,7 @@ function renderStep3(w, total) {
           type="text"
           id="writeInput"
           class="write-input"
-          placeholder="Type the English word here..."
+          placeholder="Type the ${escapeHtml(langName)} word here..."
           value="${escapeHtml(ws.userInput)}"
           autocomplete="off"
           ${ws.answered ? "disabled" : ""}
@@ -1826,11 +2462,11 @@ function renderStep3(w, total) {
       ${
         !ws.answered
           ? `<div class="hint-box">
-              <button id="hintBtn" class="btn btn-ghost" type="button">Show Hint</button>
+              <button id="hintBtn" class="btn btn-ghost btn-sm" type="button">Show Hint</button>
               ${
                 ws.showHint
-                  ? `<span style="margin-left:10px;">Starts with: <strong>${escapeHtml(maskedHint)}</strong>${
-                      w.turkish ? ` • Turkish: <strong>${escapeHtml(w.turkish)}</strong>` : ""
+                  ? `<span>Starts with: <strong>${escapeHtml(maskedHint)}</strong>${
+                      w.turkish ? ` • ${escapeHtml(targetLangName)}: <strong>${escapeHtml(w.turkish)}</strong>` : ""
                     }</span>`
                   : ""
               }
@@ -1862,8 +2498,9 @@ function renderStep3(w, total) {
     if (ws.answered) return;
 
     const val = inputEl.value.trim();
-    const cleanedVal = splitWordAndPos(val).word.toLowerCase();
-    const isCorrect = cleanedVal === w.word.toLowerCase();
+    const cleanedVal = splitWordAndPos(val).word.normalize("NFC").toLowerCase();
+    const expectedVal = w.word.normalize("NFC").toLowerCase();
+    const isCorrect = cleanedVal === expectedVal;
 
     state.writeResults[w.id] = {
       answered: true,
@@ -1904,7 +2541,7 @@ function renderStep3(w, total) {
   bindNavButtons();
 }
 
-// STEP 4: SAT Words in Context (Independently randomized; mistakes force tomorrow's review)
+// STEP 4: SAT Words in Context
 function renderStep4(w, todayWords, allCheckedWords) {
   if (!state.satResults[w.id]) {
     state.satResults[w.id] = {
@@ -1919,8 +2556,7 @@ function renderStep4(w, todayWords, allCheckedWords) {
   const passageRaw =
     w.satPassage ||
     `Considering the context of the passage, the idea—defined as ${w.definition
-      .replace(/\.$/, "")
-      .toLowerCase()}—was most accurately expressed as ______.`;
+      .replace(/\.$/, "")}—was most accurately expressed as ______.`;
 
   const displayBlank = ss.answered ? escapeHtml(w.word) : "&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;";
   const formattedPassage = escapeHtml(passageRaw).replace(
@@ -1942,7 +2578,7 @@ function renderStep4(w, todayWords, allCheckedWords) {
           .map((opt, idx) => {
             let cls = "sat-option-btn";
             if (ss.answered) {
-              if (opt.toLowerCase() === w.word.toLowerCase()) cls += " correct";
+              if (opt.normalize("NFC").toLowerCase() === w.word.normalize("NFC").toLowerCase()) cls += " correct";
               else if (opt === ss.selected) cls += " wrong";
             }
             return `
@@ -1972,14 +2608,15 @@ function renderStep4(w, todayWords, allCheckedWords) {
       }
     </article>
 
-    ${renderNavBar(todayWords.length, "Restart from Step 1")}
+    ${renderNavBar(todayWords.length, "Proceed to Step 5: Reading →")}
   `;
 
   studyStageEl.querySelectorAll(".sat-option-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (ss.answered) return;
       const choice = btn.dataset.option;
-      const isCorrect = choice.toLowerCase() === w.word.toLowerCase();
+      const isCorrect =
+        choice.normalize("NFC").toLowerCase() === w.word.normalize("NFC").toLowerCase();
 
       ss.selected = choice;
       ss.answered = true;
@@ -2003,26 +2640,293 @@ function renderStep4(w, todayWords, allCheckedWords) {
     });
   });
 
-  bindNavButtons(true);
+  bindNavButtons();
+}
+
+// STEP 5: AI-Generated 800+ Word Contextual Reading Passage
+function renderStep5(words) {
+  const passage = state.dailySession.readingPassage;
+  const hasKey = Boolean((state.settings.geminiApiKey || "").trim());
+  const currentSig = getDailyWordIdsSignature();
+  const isStale = Boolean(passage && passage.wordIdsSignature && passage.wordIdsSignature !== currentSig);
+  const dominantLang = getDominantActiveLanguage(words);
+
+  let analysis = null;
+  let coveredCount = 0;
+
+  if (passage && Array.isArray(passage.paragraphs) && passage.paragraphs.length) {
+    analysis = analyzeAndHighlightPassage(passage.paragraphs, words);
+    coveredCount = words.filter((w) => (analysis.counts[w.id] || 0) > 0).length;
+    const pct = Math.round((coveredCount / words.length) * 100);
+    progressBarFill.style.width = `${pct}%`;
+    progressText.textContent = `${coveredCount} / ${words.length} words in passage`;
+  } else {
+    progressBarFill.style.width = "0%";
+    progressText.textContent = `0 / ${words.length} words in passage`;
+  }
+
+  const selectedWord = state.selectedReadingWordId
+    ? words.find((w) => w.id === state.selectedReadingWordId)
+    : null;
+  const targetLangName = getLangName(state.settings.targetLang || "tr");
+
+  const lookupBarHtml = selectedWord
+    ? `
+      <div id="readingLookupBar" class="reading-lookup-bar">
+        <div class="lookup-top">
+          <div class="lookup-word-group">
+            <span class="lookup-word">${escapeHtml(selectedWord.word)}</span>
+            ${selectedWord.pos ? `<span class="pos-pill">(${escapeHtml(selectedWord.pos)})</span>` : ""}
+            ${selectedWord.ipa ? `<span class="muted-text" style="font-size:0.86rem;">${escapeHtml(selectedWord.ipa)}</span>` : ""}
+            <button id="lookupSpeakBtn" class="speak-btn" style="width:32px;height:32px;font-size:0.95rem;" title="Pronounce word" type="button">🔊</button>
+          </div>
+          <button id="closeLookupBtn" class="btn btn-ghost btn-sm" type="button">✕</button>
+        </div>
+        <p class="lookup-meaning">${escapeHtml(selectedWord.definition)}</p>
+        ${
+          selectedWord.turkish
+            ? `<p class="lookup-translation">${escapeHtml(targetLangName)}: ${escapeHtml(selectedWord.turkish)}</p>`
+            : ""
+        }
+      </div>
+    `
+    : "";
+
+  studyStageEl.innerHTML = `
+    <div class="reading-controls-card">
+      <div class="reading-controls-grid">
+        <div class="control-group">
+          <label for="readingStyleSelect">Passage Style</label>
+          <select id="readingStyleSelect" class="select-input">
+            <option value="scientific" ${state.readingStyle === "scientific" ? "selected" : ""}>Scientific Article (850–1,050 words)</option>
+            <option value="sat" ${state.readingStyle === "sat" ? "selected" : ""}>SAT-Style Passage (850–1,050 words)</option>
+          </select>
+        </div>
+
+        <div class="control-group">
+          <label for="readingTopicInput">Topic (Optional)</label>
+          <input
+            type="text"
+            id="readingTopicInput"
+            class="text-input"
+            placeholder="e.g. astrophysics, ecology, neuroscience..."
+            value="${escapeHtml(state.readingTopic)}"
+          />
+        </div>
+
+        <div class="control-group">
+          <label for="readingLangSelect">Passage Language</label>
+          <select id="readingLangSelect" class="select-input">
+            <option value="auto" ${state.readingLangOverride === "auto" ? "selected" : ""}>Auto (${escapeHtml(getLangName(dominantLang))})</option>
+            ${Object.entries(LANGUAGES)
+              .filter(([code]) => code !== "auto")
+              .map(
+                ([code, info]) =>
+                  `<option value="${escapeHtml(code)}" ${
+                    state.readingLangOverride === code ? "selected" : ""
+                  }>${escapeHtml(info.name)}</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+      </div>
+
+      <div class="reading-actions-row">
+        <span class="small-note muted-text" style="margin:0;">
+          Reuses all <strong>${words.length}</strong> of today's words 2–3 times in context.
+        </span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${
+            passage
+              ? `<button id="toggleHighlightsBtn" class="btn btn-ghost btn-sm" type="button">
+                  ${state.hideReadingHighlights ? "Show Highlights" : "Hide Highlights"}
+                </button>`
+              : ""
+          }
+          <button id="generateReadingBtn" class="btn btn-primary" type="button" ${
+            state.isGeneratingReading ? "disabled" : ""
+          }>
+            ${
+              state.isGeneratingReading
+                ? "Generating 800+ Word Passage..."
+                : passage
+                ? "Regenerate Passage"
+                : "Generate Passage with AI"
+            }
+          </button>
+        </div>
+      </div>
+
+      ${
+        !hasKey
+          ? `<div class="reading-notice">
+              <span>Paste your free Gemini API key in <strong>Section 5 (AI Reading Setup)</strong> in the sidebar to generate passages.</span>
+              <button id="focusApiKeyBtn" class="btn btn-secondary btn-sm" type="button">Enter API Key</button>
+            </div>`
+          : ""
+      }
+
+      ${
+        isStale
+          ? `<div class="reading-notice">
+              <span>Today's word queue changed after this passage was generated.</span>
+              <button id="regenStaleBtn" class="btn btn-secondary btn-sm" type="button">Update Passage</button>
+            </div>`
+          : ""
+      }
+
+      ${
+        state.readingError
+          ? `<div class="write-feedback feedback-wrong" style="margin-top:0;">${escapeHtml(state.readingError)}</div>`
+          : ""
+      }
+    </div>
+
+    ${lookupBarHtml}
+
+    ${
+      passage && analysis
+        ? `
+          <article class="reading-article-card">
+            <div class="reading-article-header">
+              <div class="reading-badges">
+                <span class="queue-pill new">${
+                  passage.style === "sat" ? "SAT-Style Passage" : "Scientific Article"
+                }</span>
+                <span class="lang-pill">${escapeHtml(passage.languageName || "English")}</span>
+                <span class="schedule-pill">${passage.wordCount} words</span>
+                ${
+                  passage.modelUsed
+                    ? `<span class="schedule-pill">${escapeHtml(passage.modelUsed)}</span>`
+                    : ""
+                }
+              </div>
+              <h2 class="reading-title">${escapeHtml(passage.title)}</h2>
+            </div>
+
+            <div class="reading-body ${state.hideReadingHighlights ? "highlights-hidden" : ""}">
+              ${analysis.highlightedParagraphs.map((p) => `<p>${p}</p>`).join("")}
+            </div>
+          </article>
+
+          <div class="usage-tracker-card">
+            <div class="usage-tracker-header">
+              <span class="section-label" style="margin:0;">Daily Word Tracker (Click any word for definition &amp; pronunciation)</span>
+              <span class="schedule-pill">${coveredCount} / ${words.length} covered</span>
+            </div>
+            <div class="usage-chips">
+              ${words
+                .map((w) => {
+                  const count = analysis.counts[w.id] || 0;
+                  const cls = count >= 2 ? "ok" : count === 1 ? "low" : "missing";
+                  return `
+                    <button type="button" class="usage-chip ${cls}" data-chip-word-id="${escapeHtml(w.id)}">
+                      <span>${escapeHtml(w.word)}</span>
+                      <span class="usage-count">×${count}</span>
+                    </button>
+                  `;
+                })
+                .join("")}
+            </div>
+          </div>
+        `
+        : `
+          <div class="study-card empty-state">
+            <h3>Contextual Reading Practice</h3>
+            <p class="muted-text">
+              Generate an 850–1,050 word scientific or SAT-style passage weaving all <strong>${words.length}</strong> of today's daily words in 2–3 times each. Click any highlighted word while reading to see its meaning, translation, and pronunciation.
+            </p>
+          </div>
+        `
+    }
+
+    <div class="nav-controls">
+      <button id="backToStep4Btn" class="btn btn-ghost" type="button">← Back to Step 4</button>
+      <div class="nav-right">
+        <button id="restartStep1Btn" class="btn btn-primary" type="button">Restart from Step 1</button>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("readingStyleSelect")?.addEventListener("change", (e) => {
+    state.readingStyle = e.target.value;
+  });
+
+  document.getElementById("readingTopicInput")?.addEventListener("input", (e) => {
+    state.readingTopic = e.target.value;
+  });
+
+  document.getElementById("readingLangSelect")?.addEventListener("change", (e) => {
+    state.readingLangOverride = e.target.value;
+  });
+
+  document.getElementById("generateReadingBtn")?.addEventListener("click", generateReadingPassage);
+  document.getElementById("regenStaleBtn")?.addEventListener("click", generateReadingPassage);
+
+  document.getElementById("toggleHighlightsBtn")?.addEventListener("click", () => {
+    state.hideReadingHighlights = !state.hideReadingHighlights;
+    renderStudyStage();
+  });
+
+  document.getElementById("focusApiKeyBtn")?.addEventListener("click", () => {
+    geminiApiKeyInput?.scrollIntoView({ behavior: "smooth", block: "center" });
+    geminiApiKeyInput?.focus();
+  });
+
+  document.getElementById("lookupSpeakBtn")?.addEventListener("click", () => {
+    if (selectedWord) speakWord(selectedWord.word, selectedWord.fileLang);
+  });
+
+  document.getElementById("closeLookupBtn")?.addEventListener("click", () => {
+    state.selectedReadingWordId = null;
+    renderStudyStage();
+  });
+
+  studyStageEl.querySelectorAll(".reading-highlight").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedReadingWordId = btn.dataset.readingWordId;
+      renderStudyStage();
+    });
+  });
+
+  studyStageEl.querySelectorAll(".usage-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const targetId = chip.dataset.chipWordId;
+      state.selectedReadingWordId = targetId;
+      renderStudyStage();
+      const firstHit = studyStageEl.querySelector(
+        `.reading-highlight[data-reading-word-id="${CSS.escape(targetId)}"]`
+      );
+      if (firstHit) {
+        firstHit.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
+  });
+
+  document.getElementById("backToStep4Btn")?.addEventListener("click", () => switchStep(4));
+  document.getElementById("restartStep1Btn")?.addEventListener("click", () => switchStep(1));
 }
 
 function buildSatOptions(targetWordObj, wordPool) {
   const distractors = new Set();
+  const targetLower = targetWordObj.word.normalize("NFC").toLowerCase();
+  const targetLang = resolveWordLang(targetWordObj.word, targetWordObj.fileLang);
 
   (targetWordObj.satDistractors || []).forEach((d) => {
-    if (d && d.toLowerCase() !== targetWordObj.word.toLowerCase()) {
+    if (d && d.normalize("NFC").toLowerCase() !== targetLower) {
       distractors.add(d);
     }
   });
 
+  const sameLangPool = wordPool.filter(
+    (item) =>
+      item.word.normalize("NFC").toLowerCase() !== targetLower &&
+      resolveWordLang(item.word, item.fileLang) === targetLang
+  );
+
   const samePosWords = shuffleArray(
-    wordPool
-      .filter(
-        (item) =>
-          item.word.toLowerCase() !== targetWordObj.word.toLowerCase() &&
-          targetWordObj.pos &&
-          item.pos === targetWordObj.pos
-      )
+    sameLangPool
+      .filter((item) => targetWordObj.pos && item.pos === targetWordObj.pos)
       .map((item) => item.word)
   );
   for (const w of samePosWords) {
@@ -2030,10 +2934,15 @@ function buildSatOptions(targetWordObj, wordPool) {
     distractors.add(w);
   }
 
+  for (const w of shuffleArray(sameLangPool.map((item) => item.word))) {
+    if (distractors.size >= 3) break;
+    distractors.add(w);
+  }
+
   const otherDeckWords = shuffleArray(
     wordPool
       .map((item) => item.word)
-      .filter((w) => w.toLowerCase() !== targetWordObj.word.toLowerCase())
+      .filter((w) => w.normalize("NFC").toLowerCase() !== targetLower)
   );
   for (const w of otherDeckWords) {
     if (distractors.size >= 3) break;
@@ -2042,7 +2951,7 @@ function buildSatOptions(targetWordObj, wordPool) {
 
   for (const w of shuffleArray(FALLBACK_DISTRACTORS)) {
     if (distractors.size >= 3) break;
-    if (w.toLowerCase() !== targetWordObj.word.toLowerCase()) {
+    if (w.toLowerCase() !== targetLower) {
       distractors.add(w);
     }
   }
@@ -2067,35 +2976,38 @@ function renderNavBar(total, endLabel) {
   `;
 }
 
-function bindNavButtons(isFinalStep = false) {
+function bindNavButtons() {
   document.getElementById("prevBtn")?.addEventListener("click", prevCard);
-  document.getElementById("nextBtn")?.addEventListener("click", () => {
-    const words = getActiveWords();
-    if (isFinalStep && state.currentIndex === words.length - 1) {
-      switchStep(1);
-    } else {
-      nextCard();
-    }
-  });
+  document.getElementById("nextBtn")?.addEventListener("click", nextCard);
 }
 
-// ---------- Helpers ----------
+// ---------- Unicode-Safe Matching & Utilities ----------
+function buildWordMatchRegex(word, langCode = "en", globalFlag = false) {
+  const escaped = escapeRegex(String(word || "").trim());
+  const flags = globalFlag ? "giu" : "iu";
+
+  // Non-space or agglutinative CJK/Korean scripts: match directly without ASCII word boundaries
+  if (langCode === "ko" || langCode === "ja" || langCode === "zh") {
+    return new RegExp(`(${escaped})`, flags);
+  }
+
+  // For words of 4+ characters in Latin/Cyrillic/Greek/Arabic scripts, allow short inflections (plurals, tenses)
+  const chars = Array.from(word.trim());
+  if (chars.length >= 4 && !word.includes(" ")) {
+    return new RegExp(`(?<![\\p{L}\\p{M}])(${escaped}[\\p{L}\\p{M}]{0,4})(?![\\p{L}\\p{M}])`, flags);
+  }
+
+  return new RegExp(`(?<![\\p{L}\\p{M}])(${escaped})(?![\\p{L}\\p{M}])`, flags);
+}
+
+function highlightTargetWord(sentence, word, langCode = "en") {
+  const safeSentence = escapeHtml(sentence);
+  const regex = buildWordMatchRegex(word, langCode, true);
+  return safeSentence.replace(regex, `<span class="highlight-word">$1</span>`);
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function speakWord(word) {
-  if (!("speechSynthesis" in window)) return;
-  window.speechSynthesis.cancel();
-  const utter = new SpeechSynthesisUtterance(word);
-  utter.lang = "en-US";
-  window.speechSynthesis.speak(utter);
-}
-
-function highlightTargetWord(sentence, word) {
-  const safeSentence = escapeHtml(sentence);
-  const regex = new RegExp(`\\b(${escapeRegex(word)}\\w*)\\b`, "gi");
-  return safeSentence.replace(regex, `<span class="highlight-word">$1</span>`);
 }
 
 function shuffleArray(arr) {
