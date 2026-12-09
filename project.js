@@ -13,7 +13,12 @@ import {
   getFirestore,
   doc,
   getDoc,
-  setDoc
+  setDoc,
+  collection,
+  query,
+  where,
+  getDocs,
+  updateDoc
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
 
 // ---------- Firebase Initialization ----------
@@ -41,6 +46,11 @@ googleProvider.setCustomParameters({ prompt: "select_account" });
 
 let currentUser = null;
 let isSyncingFromCloud = false;
+let presenceTimerId = null;
+let friendsRefreshTimerId = null;
+let friendProfilesCache = [];
+let activeNudges = [];
+let sentNudgesToday = new Set();
 
 // Configure PDF.js worker
 if (window.pdfjsLib) {
@@ -134,6 +144,7 @@ let state = {
     targetLang: "tr",
     geminiApiKey: ""
   },
+  friendCode: "",
   streak: createEmptyStreak(),
   dailySession: createEmptyDailySession(""),
   currentStep: 1,
@@ -168,6 +179,22 @@ const userNameEl = document.getElementById("userName");
 const userEmailEl = document.getElementById("userEmail");
 const signOutBtn = document.getElementById("signOutBtn");
 const authStatusEl = document.getElementById("authStatus");
+
+const friendsCountBadgeEl = document.getElementById("friendsCountBadge");
+const friendsSignedOutNoteEl = document.getElementById("friendsSignedOutNote");
+const friendsSignedInBodyEl = document.getElementById("friendsSignedInBody");
+const myFriendCodeEl = document.getElementById("myFriendCode");
+const copyFriendCodeBtn = document.getElementById("copyFriendCodeBtn");
+const addFriendForm = document.getElementById("addFriendForm");
+const friendCodeInput = document.getElementById("friendCodeInput");
+const addFriendBtn = document.getElementById("addFriendBtn");
+const friendsListEl = document.getElementById("friendsList");
+const friendsStatusEl = document.getElementById("friendsStatus");
+
+const nudgeBannerEl = document.getElementById("nudgeBanner");
+const nudgeBannerTextEl = document.getElementById("nudgeBannerText");
+const nudgeStartBtn = document.getElementById("nudgeStartBtn");
+const dismissNudgeBtn = document.getElementById("dismissNudgeBtn");
 
 const uploadLangSelect = document.getElementById("uploadLangSelect");
 const uploadBox = document.getElementById("uploadBox");
@@ -252,6 +279,9 @@ function checkAndUpdateDailyStreak() {
 
   saveState();
   renderStreakUI({ justLit: true });
+  if (currentUser) {
+    updatePresenceHeartbeat(true);
+  }
 }
 
 function renderStreakUI({ justLit = false } = {}) {
@@ -273,10 +303,422 @@ function renderStreakUI({ justLit = false } = {}) {
 
   if (justLit) {
     streakBadgeEl.classList.remove("just-lit");
-    void streakBadgeEl.offsetWidth; // Restart animation
+    void streakBadgeEl.offsetWidth;
     streakBadgeEl.classList.add("just-lit");
     setTimeout(() => streakBadgeEl.classList.remove("just-lit"), 650);
   }
+}
+
+// ---------- Friends, Presence & Login Nudges ----------
+function setFriendsStatus(msg, isError = false) {
+  if (!friendsStatusEl) return;
+  friendsStatusEl.style.color = isError ? "var(--danger)" : "var(--primary)";
+  friendsStatusEl.textContent = msg;
+}
+
+function generateFriendCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let code = "VL-";
+  for (let i = 0; i < 6; i++) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return code;
+}
+
+async function ensureFriendCodeForUser(user, existingCode = "") {
+  if (!user) return "";
+  let code = String(existingCode || "").trim().toUpperCase();
+  const displayName = user.displayName || user.email?.split("@")[0] || "Learner";
+
+  if (!code) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const candidate = generateFriendCode();
+      const codeRef = doc(db, "friendCodes", candidate);
+      const snap = await getDoc(codeRef);
+      if (!snap.exists()) {
+        code = candidate;
+        break;
+      }
+    }
+    if (!code) code = generateFriendCode();
+  }
+
+  await setDoc(
+    doc(db, "friendCodes", code),
+    {
+      uid: user.uid,
+      displayName,
+      code,
+      updatedAt: new Date().toISOString()
+    },
+    { merge: true }
+  );
+
+  await setDoc(
+    doc(db, "users", user.uid),
+    {
+      uid: user.uid,
+      displayName,
+      friendCode: code
+    },
+    { merge: true }
+  );
+
+  return code;
+}
+
+async function updatePresenceHeartbeat(isOnline = true) {
+  if (!currentUser) return;
+  normalizeStreak();
+  const displayName =
+    currentUser.displayName || currentUser.email?.split("@")[0] || "Learner";
+
+  try {
+    await setDoc(
+      doc(db, "users", currentUser.uid),
+      {
+        uid: currentUser.uid,
+        displayName,
+        friendCode: state.friendCode || "",
+        currentStreak: state.streak.currentStreak || 0,
+        longestStreak: state.streak.longestStreak || 0,
+        lastCompletedDate: state.streak.lastCompletedDate || null,
+        isOnline: Boolean(isOnline),
+        lastSeen: Date.now()
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    console.warn("Presence update failed:", err);
+  }
+}
+
+function startSocialLoops() {
+  stopSocialLoops();
+  updatePresenceHeartbeat(true);
+  loadFriendsAndStreaks();
+  loadLoginNudgesForToday();
+
+  presenceTimerId = setInterval(() => {
+    if (currentUser && document.visibilityState !== "hidden") {
+      updatePresenceHeartbeat(true);
+    }
+  }, 60000);
+
+  friendsRefreshTimerId = setInterval(() => {
+    if (currentUser && document.visibilityState !== "hidden") {
+      loadFriendsAndStreaks();
+    }
+  }, 45000);
+}
+
+function stopSocialLoops() {
+  if (presenceTimerId) {
+    clearInterval(presenceTimerId);
+    presenceTimerId = null;
+  }
+  if (friendsRefreshTimerId) {
+    clearInterval(friendsRefreshTimerId);
+    friendsRefreshTimerId = null;
+  }
+}
+
+function isFriendOnline(profile) {
+  if (!profile?.isOnline || !profile?.lastSeen) return false;
+  return Date.now() - Number(profile.lastSeen) <= 150000; // 2.5 minutes
+}
+
+async function loadFriendsAndStreaks() {
+  if (!currentUser) {
+    friendProfilesCache = [];
+    renderFriendsUI();
+    return;
+  }
+
+  try {
+    const q = query(
+      collection(db, "friendships"),
+      where("users", "array-contains", currentUser.uid)
+    );
+    const snap = await getDocs(q);
+    const friendUids = [];
+
+    snap.forEach((docSnap) => {
+      const data = docSnap.data();
+      const users = Array.isArray(data?.users) ? data.users : [];
+      const otherUid = users.find((u) => u && u !== currentUser.uid);
+      if (otherUid && !friendUids.includes(otherUid)) {
+        friendUids.push(otherUid);
+      }
+    });
+
+    const profiles = await Promise.all(
+      friendUids.map(async (uid) => {
+        try {
+          const uSnap = await getDoc(doc(db, "users", uid));
+          if (!uSnap.exists()) return null;
+          const d = uSnap.data();
+          const today = getLocalDateStr(0);
+          const yesterday = getLocalDateStr(-1);
+          let streakVal = Number(d.currentStreak) || 0;
+          if (
+            d.lastCompletedDate &&
+            d.lastCompletedDate !== today &&
+            d.lastCompletedDate !== yesterday
+          ) {
+            streakVal = 0;
+          }
+          return {
+            uid,
+            displayName: d.displayName || "Friend",
+            friendCode: d.friendCode || "",
+            currentStreak: streakVal,
+            lastCompletedDate: d.lastCompletedDate || null,
+            isOnline: Boolean(d.isOnline),
+            lastSeen: Number(d.lastSeen) || 0
+          };
+        } catch (_) {
+          return null;
+        }
+      })
+    );
+
+    friendProfilesCache = profiles.filter(Boolean);
+    renderFriendsUI();
+  } catch (err) {
+    console.warn("Could not load friends:", err);
+  }
+}
+
+async function addFriendByCode(rawCode) {
+  if (!currentUser) return;
+  const code = String(rawCode || "").trim().toUpperCase();
+  if (!code) {
+    setFriendsStatus("Enter a friend code first.", true);
+    return;
+  }
+
+  addFriendBtn.disabled = true;
+  setFriendsStatus("Looking up code...");
+
+  try {
+    const codeSnap = await getDoc(doc(db, "friendCodes", code));
+    if (!codeSnap.exists()) {
+      setFriendsStatus("No user found with that friend code.", true);
+      return;
+    }
+
+    const target = codeSnap.data();
+    const targetUid = target?.uid;
+    if (!targetUid) {
+      setFriendsStatus("Invalid friend code record.", true);
+      return;
+    }
+
+    if (targetUid === currentUser.uid) {
+      setFriendsStatus("You cannot add your own friend code.", true);
+      return;
+    }
+
+    const pairId = [currentUser.uid, targetUid].sort().join("_");
+    const pairRef = doc(db, "friendships", pairId);
+    const existingPair = await getDoc(pairRef);
+
+    if (existingPair.exists()) {
+      setFriendsStatus(`Already friends with ${target.displayName || "this user"}.`);
+      await loadFriendsAndStreaks();
+      return;
+    }
+
+    await setDoc(pairRef, {
+      users: [currentUser.uid, targetUid].sort(),
+      status: "accepted",
+      createdAt: new Date().toISOString()
+    });
+
+    if (friendCodeInput) friendCodeInput.value = "";
+    setFriendsStatus(`Added ${target.displayName || "friend"}!`);
+    await loadFriendsAndStreaks();
+  } catch (err) {
+    console.error("Add friend failed:", err);
+    setFriendsStatus(`Could not add friend: ${err.message}`, true);
+  } finally {
+    addFriendBtn.disabled = false;
+  }
+}
+
+async function sendNudgeToFriend(friendProfile) {
+  if (!currentUser || !friendProfile?.uid) return;
+  const today = getLocalDateStr(0);
+  const nudgeId = `${currentUser.uid}_${friendProfile.uid}_${today}`;
+
+  if (sentNudgesToday.has(friendProfile.uid)) {
+    setFriendsStatus(`Already nudged ${friendProfile.displayName} today.`);
+    return;
+  }
+
+  try {
+    await setDoc(doc(db, "nudges", nudgeId), {
+      fromUid: currentUser.uid,
+      fromName: currentUser.displayName || currentUser.email?.split("@")[0] || "A friend",
+      toUid: friendProfile.uid,
+      date: today,
+      seen: false,
+      createdAt: new Date().toISOString()
+    });
+
+    sentNudgesToday.add(friendProfile.uid);
+    setFriendsStatus(`Nudged ${friendProfile.displayName}! They will see it when they log in.`);
+    renderFriendsUI();
+  } catch (err) {
+    console.error("Send nudge failed:", err);
+    setFriendsStatus(`Could not send nudge: ${err.message}`, true);
+  }
+}
+
+async function loadLoginNudgesForToday() {
+  if (!currentUser) {
+    activeNudges = [];
+    renderNudgeBanner();
+    return;
+  }
+
+  const today = getLocalDateStr(0);
+
+  try {
+    const q = query(
+      collection(db, "nudges"),
+      where("toUid", "==", currentUser.uid),
+      where("date", "==", today),
+      where("seen", "==", false)
+    );
+    const snap = await getDocs(q);
+    const list = [];
+    snap.forEach((d) => {
+      list.push({ id: d.id, ...d.data() });
+    });
+    activeNudges = list;
+    renderNudgeBanner();
+  } catch (err) {
+    console.warn("Could not load login nudges:", err);
+  }
+}
+
+async function markActiveNudgesSeen() {
+  if (!activeNudges.length) {
+    renderNudgeBanner();
+    return;
+  }
+
+  const toUpdate = [...activeNudges];
+  activeNudges = [];
+  renderNudgeBanner();
+
+  await Promise.all(
+    toUpdate.map(async (n) => {
+      try {
+        await updateDoc(doc(db, "nudges", n.id), {
+          seen: true,
+          seenAt: new Date().toISOString()
+        });
+      } catch (_) {}
+    })
+  );
+}
+
+function renderNudgeBanner() {
+  if (!nudgeBannerEl || !nudgeBannerTextEl) return;
+
+  if (!currentUser || !activeNudges.length) {
+    nudgeBannerEl.classList.add("hidden");
+    nudgeBannerTextEl.textContent = "";
+    return;
+  }
+
+  const names = [...new Set(activeNudges.map((n) => n.fromName || "A friend"))];
+  const label =
+    names.length === 1
+      ? `${names[0]} nudged you to finish today's words!`
+      : `${names.join(" and ")} nudged you to finish today's words!`;
+
+  nudgeBannerTextEl.textContent = label;
+  nudgeBannerEl.classList.remove("hidden");
+}
+
+function renderFriendsUI() {
+  if (!friendsSignedOutNoteEl || !friendsSignedInBodyEl) return;
+
+  if (!currentUser) {
+    friendsSignedOutNoteEl.classList.remove("hidden");
+    friendsSignedInBodyEl.classList.add("hidden");
+    if (friendsCountBadgeEl) friendsCountBadgeEl.textContent = "0";
+    return;
+  }
+
+  friendsSignedOutNoteEl.classList.add("hidden");
+  friendsSignedInBodyEl.classList.remove("hidden");
+  if (myFriendCodeEl) myFriendCodeEl.textContent = state.friendCode || "------";
+  if (friendsCountBadgeEl) friendsCountBadgeEl.textContent = String(friendProfilesCache.length);
+
+  if (!friendsListEl) return;
+
+  if (!friendProfilesCache.length) {
+    friendsListEl.innerHTML = `<p class="muted-text small-note">No friends added yet. Share your code or enter a friend's code above.</p>`;
+    return;
+  }
+
+  const today = getLocalDateStr(0);
+
+  friendsListEl.innerHTML = friendProfilesCache
+    .map((f) => {
+      const online = isFriendOnline(f);
+      const litToday = f.lastCompletedDate === today;
+      const alreadyNudged = sentNudgesToday.has(f.uid);
+
+      return `
+        <div class="friend-item">
+          <div class="friend-main">
+            <span
+              class="presence-dot ${online ? "online" : "offline"}"
+              title="${online ? "Online" : "Offline"}"
+            ></span>
+            <div class="friend-info">
+              <span class="friend-name" title="${escapeHtml(f.displayName)}">${escapeHtml(f.displayName)}</span>
+              <div class="friend-sub">
+                <span>${online ? "Online" : "Offline"}</span>
+                <span
+                  class="friend-streak ${litToday ? "lit" : "unlit"}"
+                  title="${litToday ? "Lit today's flame" : "Has not finished today's words yet"}"
+                >
+                  <span class="friend-mini-flame" aria-hidden="true">🔥</span>
+                  <span>${f.currentStreak}</span>
+                </span>
+              </div>
+            </div>
+          </div>
+          ${
+            litToday
+              ? `<span class="badge">Done</span>`
+              : `<button
+                  class="nudge-btn"
+                  data-nudge-uid="${escapeHtml(f.uid)}"
+                  type="button"
+                  ${alreadyNudged ? "disabled" : ""}
+                >
+                  ${alreadyNudged ? "Nudged" : "Nudge"}
+                </button>`
+          }
+        </div>
+      `;
+    })
+    .join("");
+
+  friendsListEl.querySelectorAll(".nudge-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = friendProfilesCache.find((item) => item.uid === btn.dataset.nudgeUid);
+      if (target) sendNudgeToFriend(target);
+    });
+  });
 }
 
 // ---------- Auth & Firestore Sync ----------
@@ -300,6 +742,7 @@ function createDefaultUserData() {
       targetLang: "tr",
       geminiApiKey: ""
     },
+    friendCode: "",
     streak: createEmptyStreak(),
     dailySession: createEmptyDailySession(getLocalDateStr(0)),
     writeResults: {},
@@ -340,12 +783,18 @@ async function signInWithGoogle() {
 }
 
 function clearLocalWorkspace() {
+  stopSocialLoops();
+  friendProfilesCache = [];
+  activeNudges = [];
+  sentNudgesToday.clear();
+
   state.files = [];
   state.settings = {
     dailyLimit: 15,
     targetLang: "tr",
     geminiApiKey: ""
   };
+  state.friendCode = "";
   state.streak = createEmptyStreak();
   state.dailySession = createEmptyDailySession(getLocalDateStr(0));
   state.currentStep = 1;
@@ -375,6 +824,7 @@ function clearLocalWorkspace() {
 
 async function signOutUser() {
   try {
+    await updatePresenceHeartbeat(false);
     await signOut(auth);
     clearLocalWorkspace();
     setAuthStatus("Signed out. Local cache cleared.");
@@ -387,14 +837,21 @@ async function signOutUser() {
 
 async function saveUserData(uid) {
   if (!uid || isSyncingFromCloud) return;
+  normalizeStreak();
   try {
     const userRef = doc(db, "users", uid);
     await setDoc(
       userRef,
       {
+        uid,
+        displayName: currentUser?.displayName || currentUser?.email?.split("@")[0] || "Learner",
+        friendCode: state.friendCode || "",
         files: state.files,
         settings: state.settings,
         streak: state.streak,
+        currentStreak: state.streak.currentStreak || 0,
+        longestStreak: state.streak.longestStreak || 0,
+        lastCompletedDate: state.streak.lastCompletedDate || null,
         dailySession: state.dailySession,
         writeResults: state.writeResults,
         satResults: state.satResults,
@@ -460,98 +917,106 @@ onAuthStateChanged(auth, async (user) => {
   currentUser = user;
   updateAuthUI(user);
 
-  if (user) {
-    setAuthStatus("Syncing your account...");
-    const localFilesBeforeSync = Array.isArray(state.files) ? [...state.files] : [];
-    const localSettingsBeforeSync = { ...state.settings };
-    const localStreakBeforeSync = { ...state.streak };
-    const { data: cloudData, created, failed } = await loadOrCreateUserData(user.uid);
+  if (!user) {
+    stopSocialLoops();
+    renderFriendsUI();
+    renderNudgeBanner();
+    return;
+  }
 
-    if (failed || !cloudData) return;
+  setAuthStatus("Syncing your account...");
+  const localFilesBeforeSync = Array.isArray(state.files) ? [...state.files] : [];
+  const localSettingsBeforeSync = { ...state.settings };
+  const localStreakBeforeSync = { ...state.streak };
+  const { data: cloudData, created, failed } = await loadOrCreateUserData(user.uid);
 
-    let shouldPushToCloud = false;
-    isSyncingFromCloud = true;
-    try {
-      const cloudFiles = Array.isArray(cloudData.files) ? cloudData.files : [];
+  if (failed || !cloudData) return;
 
-      if (cloudFiles.length === 0 && localFilesBeforeSync.length > 0) {
-        state.files = localFilesBeforeSync;
-        shouldPushToCloud = true;
-      } else {
-        state.files = cloudFiles;
-      }
+  let shouldPushToCloud = false;
+  isSyncingFromCloud = true;
+  try {
+    const cloudFiles = Array.isArray(cloudData.files) ? cloudData.files : [];
 
-      state.files.forEach((f) => {
-        if (!f.lang) f.lang = "en";
-        if (Array.isArray(f.words)) f.words.forEach(ensureSrs);
-      });
+    if (cloudFiles.length === 0 && localFilesBeforeSync.length > 0) {
+      state.files = localFilesBeforeSync;
+      shouldPushToCloud = true;
+    } else {
+      state.files = cloudFiles;
+    }
 
-      const cloudSettings = cloudData.settings || {};
-      state.settings = {
-        dailyLimit:
-          Number.isInteger(cloudSettings.dailyLimit) && cloudSettings.dailyLimit >= 1
-            ? cloudSettings.dailyLimit
-            : localSettingsBeforeSync.dailyLimit || 15,
-        targetLang: cloudSettings.targetLang || localSettingsBeforeSync.targetLang || "tr",
-        geminiApiKey: cloudSettings.geminiApiKey || localSettingsBeforeSync.geminiApiKey || ""
+    state.files.forEach((f) => {
+      if (!f.lang) f.lang = "en";
+      if (Array.isArray(f.words)) f.words.forEach(ensureSrs);
+    });
+
+    const cloudSettings = cloudData.settings || {};
+    state.settings = {
+      dailyLimit:
+        Number.isInteger(cloudSettings.dailyLimit) && cloudSettings.dailyLimit >= 1
+          ? cloudSettings.dailyLimit
+          : localSettingsBeforeSync.dailyLimit || 15,
+      targetLang: cloudSettings.targetLang || localSettingsBeforeSync.targetLang || "tr",
+      geminiApiKey: cloudSettings.geminiApiKey || localSettingsBeforeSync.geminiApiKey || ""
+    };
+    if (!cloudSettings.geminiApiKey && localSettingsBeforeSync.geminiApiKey) {
+      shouldPushToCloud = true;
+    }
+
+    if (cloudData.streak && typeof cloudData.streak === "object") {
+      state.streak = {
+        ...createEmptyStreak(),
+        ...cloudData.streak
       };
-      if (!cloudSettings.geminiApiKey && localSettingsBeforeSync.geminiApiKey) {
-        shouldPushToCloud = true;
-      }
+    } else if (localStreakBeforeSync.currentStreak > 0) {
+      state.streak = localStreakBeforeSync;
+      shouldPushToCloud = true;
+    } else {
+      state.streak = createEmptyStreak();
+    }
+    normalizeStreak();
 
-      if (cloudData.streak && typeof cloudData.streak === "object") {
-        state.streak = {
-          ...createEmptyStreak(),
-          ...cloudData.streak
-        };
-      } else if (localStreakBeforeSync.currentStreak > 0) {
-        state.streak = localStreakBeforeSync;
-        shouldPushToCloud = true;
-      } else {
-        state.streak = createEmptyStreak();
-      }
-      normalizeStreak();
+    syncSettingsInputs();
 
-      syncSettingsInputs();
+    const needsRandomMigration = !cloudData.dailySession?.randomPicked;
 
-      const needsRandomMigration = !cloudData.dailySession?.randomPicked;
-
-      if (cloudData.dailySession?.date === getLocalDateStr(0)) {
-        state.dailySession = {
-          ...createEmptyDailySession(getLocalDateStr(0)),
-          ...cloudData.dailySession,
-          randomPicked: true,
-          stepOrders: cloudData.dailySession.stepOrders || { 2: [], 3: [], 4: [] },
-          readingPassage: cloudData.dailySession.readingPassage || null
-        };
-        state.writeResults = cloudData.writeResults || {};
-        state.satResults = cloudData.satResults || {};
-      } else {
-        state.dailySession = createEmptyDailySession(getLocalDateStr(0));
-        state.writeResults = {};
-        state.satResults = {};
-      }
-
-      state.currentIndex = 0;
-      state.isFlipped = false;
-      state.selectedReadingWordId = null;
-
-      syncDailySession({ rebalanceNew: needsRandomMigration });
-      renderAll();
-      setAuthStatus(
-        shouldPushToCloud
-          ? "Local files merged & synced to cloud."
-          : created
-          ? "New cloud profile created."
-          : "Cloud data loaded."
-      );
-    } finally {
-      isSyncingFromCloud = false;
+    if (cloudData.dailySession?.date === getLocalDateStr(0)) {
+      state.dailySession = {
+        ...createEmptyDailySession(getLocalDateStr(0)),
+        ...cloudData.dailySession,
+        randomPicked: true,
+        stepOrders: cloudData.dailySession.stepOrders || { 2: [], 3: [], 4: [] },
+        readingPassage: cloudData.dailySession.readingPassage || null
+      };
+      state.writeResults = cloudData.writeResults || {};
+      state.satResults = cloudData.satResults || {};
+    } else {
+      state.dailySession = createEmptyDailySession(getLocalDateStr(0));
+      state.writeResults = {};
+      state.satResults = {};
     }
 
-    if (shouldPushToCloud || !cloudData.dailySession?.randomPicked) {
-      saveUserData(user.uid);
-    }
+    state.currentIndex = 0;
+    state.isFlipped = false;
+    state.selectedReadingWordId = null;
+
+    state.friendCode = await ensureFriendCodeForUser(user, cloudData.friendCode || "");
+    syncDailySession({ rebalanceNew: needsRandomMigration });
+    renderAll();
+    startSocialLoops();
+
+    setAuthStatus(
+      shouldPushToCloud
+        ? "Local files merged & synced to cloud."
+        : created
+        ? "New cloud profile created."
+        : "Cloud data loaded."
+    );
+  } finally {
+    isSyncingFromCloud = false;
+  }
+
+  if (shouldPushToCloud || !cloudData.dailySession?.randomPicked) {
+    saveUserData(user.uid);
   }
 });
 
@@ -910,6 +1375,7 @@ function syncDailySession({ forceReshuffle = false, rebalanceNew = false } = {})
     state.satResults = {};
     state.questionTranslations = {};
     state.selectedReadingWordId = null;
+    sentNudgesToday.clear();
   }
 
   let existingItems = (state.dailySession.items || []).filter((item) => {
@@ -1076,6 +1542,41 @@ function addExtraPracticeWords(count = 10) {
 function bindEvents() {
   googleSignInBtn?.addEventListener("click", signInWithGoogle);
   signOutBtn?.addEventListener("click", signOutUser);
+
+  copyFriendCodeBtn?.addEventListener("click", async () => {
+    if (!state.friendCode) return;
+    try {
+      await navigator.clipboard.writeText(state.friendCode);
+      setFriendsStatus("Friend code copied!");
+    } catch (_) {
+      setFriendsStatus(`Your code: ${state.friendCode}`);
+    }
+  });
+
+  addFriendForm?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    addFriendByCode(friendCodeInput?.value || "");
+  });
+
+  addFriendBtn?.addEventListener("click", () => {
+    addFriendByCode(friendCodeInput?.value || "");
+  });
+
+  nudgeStartBtn?.addEventListener("click", () => {
+    markActiveNudgesSeen();
+    switchStep(3);
+  });
+
+  dismissNudgeBtn?.addEventListener("click", () => {
+    markActiveNudgesSeen();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (currentUser && document.visibilityState === "visible") {
+      updatePresenceHeartbeat(true);
+      loadFriendsAndStreaks();
+    }
+  });
 
   if (uploadBox && pdfUpload) {
     uploadBox.addEventListener("click", () => {
@@ -2488,6 +2989,8 @@ function analyzeAndHighlightPassage(paragraphs, words) {
 // ---------- Sidebar Rendering ----------
 function renderAll() {
   renderStreakUI();
+  renderFriendsUI();
+  renderNudgeBanner();
   renderFileList();
   renderProgressStats();
   renderStudyStage();
