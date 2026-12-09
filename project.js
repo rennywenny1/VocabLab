@@ -54,11 +54,13 @@ const SETTINGS_KEY = "vocablab_settings_v2";
 const SESSION_KEY = "vocablab_daily_session_v3";
 
 const GEMINI_FREE_MODELS = [
-  "gemini-3.8-flash",
-  "gemini-4-hydrogen",
-  "gemini-3.6-flash",
-  "gemini-3.5-flash-lite"
+  "gemini-2.5-flash",
+  "gemini-2.0-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash-lite"
 ];
+
+let cachedWorkingGeminiModel = null;
 
 const LANGUAGES = {
   auto: { name: "Auto-detect", bcp47: "en-US", tts: "en" },
@@ -259,6 +261,7 @@ function clearLocalWorkspace() {
   state.selectedReadingWordId = null;
   state.readingError = "";
   state.satError = "";
+  cachedWorkingGeminiModel = null;
 
   try {
     localStorage.removeItem(STORAGE_KEY);
@@ -1020,7 +1023,7 @@ function bindEvents() {
   enrichBtn?.addEventListener("click", () => {
     if (state.isEnriching) {
       state.stopEnrichRequested = true;
-      setStatus("Stopping after current word...");
+      setStatus("Stopping after current batch...");
     } else {
       enrichSelectedWords();
     }
@@ -1036,6 +1039,7 @@ function bindEvents() {
   const saveGeminiKey = () => {
     const key = (geminiApiKeyInput?.value || "").trim();
     state.settings.geminiApiKey = key;
+    cachedWorkingGeminiModel = null;
     saveState();
     if (key) {
       setApiKeyStatus(currentUser ? "API key saved & synced." : "API key saved locally.");
@@ -1053,6 +1057,7 @@ function bindEvents() {
   clearApiKeyBtn?.addEventListener("click", () => {
     if (geminiApiKeyInput) geminiApiKeyInput.value = "";
     state.settings.geminiApiKey = "";
+    cachedWorkingGeminiModel = null;
     saveState();
     setApiKeyStatus("API key removed.");
     if (state.currentStep === 4 || state.currentStep === 5) renderStudyStage();
@@ -1727,7 +1732,7 @@ RULES:
 1. Keep each sentence simple, natural, and not too complicated so a learner can easily understand how the word is used in real life.
 2. You MUST include the exact target word (or a natural grammatical form of it) in the sentence.
 3. Write the sentence strictly in the specified language (do NOT add English translations or explanations).
-4. Return ONLY valid JSON (no markdown fences, no extra text):
+4. Return ONLY valid JSON:
 [
   { "id": "...", "example": "..." }
 ]
@@ -1737,12 +1742,15 @@ ${list}`;
 }
 
 async function generateExamplesBatch(targetEntries, apiKey) {
-  const BATCH_SIZE = 8;
+  const BATCH_SIZE = 10;
   for (let i = 0; i < targetEntries.length; i += BATCH_SIZE) {
     if (state.stopEnrichRequested) break;
     const chunk = targetEntries.slice(i, i + BATCH_SIZE);
     const prompt = buildExamplesBatchPrompt(chunk);
-    const { text } = await callGeminiApi(prompt, apiKey);
+    const { text } = await callGeminiApi(prompt, apiKey, {
+      maxOutputTokens: 1024,
+      jsonMode: true
+    });
     const parsed = extractJsonArray(text);
     if (!parsed) continue;
 
@@ -1818,84 +1826,95 @@ async function enrichSelectedWords({ singleTarget = null } = {}) {
   }
 }
 
-async function enrichWithTranslateAndDictionary(targetEntries) {
-  const targetLang = state.settings.targetLang || "tr";
+// Parallel enrichment (5 words at a time)
+async function enrichSingleWordLookup({ ref: w, fileLang }, targetLang) {
+  const wordLang = resolveWordLang(w.word, fileLang);
 
-  for (let i = 0; i < targetEntries.length; i++) {
-    if (state.stopEnrichRequested) break;
-    const { ref: w, fileLang } = targetEntries[i];
-    const wordLang = resolveWordLang(w.word, fileLang);
+  const tasks = [];
 
-    setStatus(`Translating & fetching context (${i + 1}/${targetEntries.length}): ${w.word}`);
+  if (!w.turkish || (!w.ipa && wordLang !== "en")) {
+    tasks.push(
+      fetchGoogleTranslate(
+        w.word,
+        w.pos,
+        fileLang === "auto" ? "auto" : wordLang,
+        targetLang
+      )
+        .then(({ translation, romanization }) => {
+          if (!w.turkish && translation) w.turkish = translation;
+          if (!w.ipa && romanization && romanization.toLowerCase() !== w.word.toLowerCase()) {
+            w.ipa = romanization;
+          }
+        })
+        .catch((err) => {
+          console.warn(`Google Translate failed for "${w.word}":`, err);
+        })
+    );
+  }
 
-    if (!w.turkish || (!w.ipa && wordLang !== "en")) {
-      try {
-        const { translation, romanization } = await fetchGoogleTranslate(
-          w.word,
-          w.pos,
-          fileLang === "auto" ? "auto" : wordLang,
-          targetLang
-        );
-        if (!w.turkish && translation) w.turkish = translation;
-        if (!w.ipa && romanization && romanization.toLowerCase() !== w.word.toLowerCase()) {
-          w.ipa = romanization;
-        }
-      } catch (err) {
-        console.warn(`Google Translate failed for "${w.word}":`, err);
-      }
-    }
+  if (wordLang === "en" && (!w.ipa || isPlaceholderExample(w.word, w.example))) {
+    tasks.push(
+      (async () => {
+        const lookupCandidates = [w.word];
+        if (w.word.includes(" ")) lookupCandidates.push(w.word.split(/\s+/)[0]);
 
-    if (wordLang === "en") {
-      const lookupCandidates = [w.word];
-      if (w.word.includes(" ")) lookupCandidates.push(w.word.split(/\s+/)[0]);
+        for (const candidate of lookupCandidates) {
+          if (w.ipa && !isPlaceholderExample(w.word, w.example)) break;
+          try {
+            const dictRes = await fetch(
+              `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(candidate)}`
+            );
+            if (dictRes.ok) {
+              const dictData = await dictRes.json();
+              const entry = dictData[0];
 
-      for (const candidate of lookupCandidates) {
-        if (w.ipa && !isPlaceholderExample(w.word, w.example)) break;
-        try {
-          const dictRes = await fetch(
-            `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(candidate)}`
-          );
-          if (dictRes.ok) {
-            const dictData = await dictRes.json();
-            const entry = dictData[0];
+              if (!w.ipa) {
+                w.ipa =
+                  entry?.phonetic ||
+                  entry?.phonetics?.find((p) => p.text)?.text ||
+                  "";
+              }
 
-            if (!w.ipa) {
-              w.ipa =
-                entry?.phonetic ||
-                entry?.phonetics?.find((p) => p.text)?.text ||
-                "";
-            }
-
-            if (isPlaceholderExample(w.word, w.example)) {
-              const bestExample = pickBestDictionaryExample(entry, w.word, w.pos);
-              if (bestExample) {
-                w.example = bestExample;
-                w.exampleAiGenerated = true;
+              if (isPlaceholderExample(w.word, w.example)) {
+                const bestExample = pickBestDictionaryExample(entry, w.word, w.pos);
+                if (bestExample) {
+                  w.example = bestExample;
+                  w.exampleAiGenerated = true;
+                }
               }
             }
-          }
-        } catch (_) {}
-      }
+          } catch (_) {}
+        }
 
-      if (!w.ipa) w.ipa = `/${w.word}/`;
-    }
+        if (!w.ipa) w.ipa = `/${w.word}/`;
+      })()
+    );
+  }
 
-    if (!w.example) {
-      w.example = buildContextualExample(w.word, w.pos, w.definition, wordLang);
-    }
+  await Promise.all(tasks);
 
-    saveState();
-    if (i === 0 || (i + 1) % 3 === 0 || targetEntries.length === 1) {
-      renderStudyStage();
-    }
-
-    if (targetEntries.length > 1 && i < targetEntries.length - 1) {
-      await sleep(250);
-    }
+  if (!w.example) {
+    w.example = buildContextualExample(w.word, w.pos, w.definition, wordLang);
   }
 }
 
-// ---------- Step 4: One-at-a-Time Question Generator (SAT Style & Default Modes) ----------
+async function enrichWithTranslateAndDictionary(targetEntries) {
+  const targetLang = state.settings.targetLang || "tr";
+  const CONCURRENCY = 5;
+
+  for (let i = 0; i < targetEntries.length; i += CONCURRENCY) {
+    if (state.stopEnrichRequested) break;
+    const batch = targetEntries.slice(i, i + CONCURRENCY);
+    const endIdx = Math.min(i + batch.length, targetEntries.length);
+    setStatus(`Translating & fetching context (${endIdx}/${targetEntries.length})...`);
+
+    await Promise.all(batch.map((entry) => enrichSingleWordLookup(entry, targetLang)));
+    saveState();
+    renderStudyStage();
+  }
+}
+
+// ---------- Step 4: Fast One-at-a-Time Question Generator ----------
 function buildSingleSatPrompt(wordObj) {
   return `You are an official Digital SAT Reading & Writing item writer.
 Write ONE authentic SAT "Words in Context" question for this English word:
@@ -1903,7 +1922,7 @@ Write ONE authentic SAT "Words in Context" question for this English word:
 - Part of speech: "${wordObj.pos || "any"}"
 - Meaning: "${wordObj.definition}"
 
-STYLE EXAMPLE (match this exact quality, tone, and structure):
+STYLE EXAMPLE:
 Word: "dogmatic"
 Passage: "Rejecting the premise that the literary magazine Ebony and Topaz (1927) should present a unified vision of Black American identity, editor Charles S. Johnson fostered his contributors’ diverse perspectives by promoting their authorial autonomy. Johnson’s self-effacement diverged from the editorial stances of W.E.B. Du Bois and Alain Locke, whose decisions for their publications were more ______."
 Distractors: ["proficient", "ambiguous", "unpretentious"]
@@ -1911,34 +1930,33 @@ Distractors: ["proficient", "ambiguous", "unpretentious"]
 STRICT RULES:
 1. Write 2–3 sophisticated academic, historical, scientific, or literary sentences in English.
 2. NEVER define the word directly, NEVER use dashes to explain the meaning, and NEVER include the target word itself in the passage.
-3. Use strong logical contrast, cause-and-effect, or concrete evidence so ONLY the target word logically completes the blank (written as exactly six underscores: ______).
-4. Provide 3 plausible English distractors of the SAME part of speech that do NOT fit the context.
-5. Return ONLY valid JSON (no markdown fences, no commentary):
+3. Use strong logical contrast or context clues so ONLY the target word completes the blank (written as exactly six underscores: ______).
+4. Provide 3 plausible English distractors of the SAME part of speech that do NOT fit.
+5. Return ONLY valid JSON:
 { "passage": "...", "distractors": ["...", "...", "..."] }`;
 }
 
 function buildSingleDefaultQuestionPrompt(wordObj, langName, level) {
   const levelGuide =
     level === "easy"
-      ? "EASY (A1–A2 beginner level): Write 1 short, clear, everyday sentence using basic vocabulary and simple grammar so a new learner can understand it easily."
+      ? "EASY (A1–A2 beginner): 1 short, clear, everyday sentence using basic vocabulary and simple grammar."
       : level === "medium"
-      ? "MEDIUM (B1 intermediate level): Write 1–2 natural, clear everyday sentences with moderate vocabulary and clear context clues."
-      : "HARD (B2–C1 upper-intermediate/advanced level): Write 1–2 thoughtful, natural sentences with richer vocabulary and nuanced context clues, but keep them readable and NOT overly complex.";
+      ? "MEDIUM (B1 intermediate): 1–2 natural, clear everyday sentences with moderate vocabulary and clear context clues."
+      : "HARD (B2–C1 upper-intermediate): 1–2 thoughtful, natural sentences with richer vocabulary and nuanced context clues, readable and not overly dense.";
 
-  return `You are a friendly language teacher creating ONE fill-in-the-blank multiple-choice question.
+  return `Create ONE fill-in-the-blank multiple-choice question.
 - Target word: "${wordObj.word}"
 - Part of speech: "${wordObj.pos || "any"}"
 - Language: "${langName}"
 - Meaning: "${wordObj.definition}"
-- Difficulty level: ${levelGuide}
+- Level: ${levelGuide}
 
 STRICT RULES:
-1. Write the sentence strictly in ${langName}.
+1. Write strictly in ${langName}.
 2. Replace the target word with exactly six underscores: ______.
-3. NEVER define the word in dashes or parentheses, and NEVER include the target word itself in the sentence.
-4. Make the context clear enough that only the target word fits naturally.
-5. Provide 3 plausible distractors in ${langName} of the SAME part of speech that do NOT fit the blank.
-6. Return ONLY valid JSON (no markdown fences, no commentary):
+3. NEVER define the word in dashes/parentheses, and NEVER include the target word itself.
+4. Provide 3 plausible distractors in ${langName} of the SAME part of speech that do NOT fit.
+5. Return ONLY valid JSON:
 { "passage": "...", "distractors": ["...", "...", "..."] }`;
 }
 
@@ -1999,7 +2017,10 @@ async function generateSingleStep4Question(wordObj, mode, level = "easy") {
         ? buildSingleSatPrompt(ref)
         : buildSingleDefaultQuestionPrompt(ref, langName, level);
 
-    const { text } = await callGeminiApi(prompt, apiKey);
+    const { text } = await callGeminiApi(prompt, apiKey, {
+      maxOutputTokens: 450,
+      jsonMode: true
+    });
     const parsed = extractJsonObject(text);
 
     const passage = String(parsed?.passage || "").trim();
@@ -2027,7 +2048,6 @@ async function generateSingleStep4Question(wordObj, mode, level = "easy") {
       };
     }
 
-    // Reset this word's current Step 4 card state so the new question & options appear fresh
     delete state.satResults[ref.id];
     saveState();
   } catch (err) {
@@ -2039,7 +2059,7 @@ async function generateSingleStep4Question(wordObj, mode, level = "easy") {
   }
 }
 
-// ---------- Step 5: Gemini AI 600+ Word Reading Passage Generator ----------
+// ---------- Step 5: Fast 600+ Word Reading Passage Generator (Append-Only Expansion) ----------
 function buildReadingPrompt(words, style, topic, langCode) {
   const langName = getLangName(langCode);
   const wordLines = words
@@ -2062,10 +2082,10 @@ function buildReadingPrompt(words, style, topic, langCode) {
 Write a single cohesive reading passage in ${langName}.
 
 REQUIREMENTS:
-1. LENGTH: The passage MUST be at least 750 to 950 words long (strictly NEVER under 600 words). Develop every paragraph fully with concrete examples, mechanisms, and analysis.
+1. LENGTH: The passage MUST be 750 to 900 words long (strictly NEVER under 600 words). Develop every paragraph fully with concrete examples and analysis.
 2. STYLE: ${styleInstruction}
 3. TOPIC: ${topicInstruction}
-4. VOCABULARY INTEGRATION: Naturally incorporate EVERY SINGLE word from the list below at least 1–2 times across different paragraphs. Use the exact word (or natural grammatical inflections) in contexts that accurately match its given meaning. Do NOT skip any word.
+4. VOCABULARY INTEGRATION: Naturally incorporate EVERY SINGLE word from the list below at least 1–2 times across different paragraphs. Use the exact word (or natural grammatical inflections) in contexts that match its meaning. Do NOT skip any word.
 5. FORMATTING:
    - First line MUST be: TITLE: <Your Compelling Title>
    - Follow with a blank line and 6 to 8 well-developed paragraphs of pure prose.
@@ -2076,35 +2096,44 @@ TARGET VOCABULARY LIST (${words.length} words — ALL MUST APPEAR):
 ${wordLines}`;
 }
 
-function buildReadingExpansionPrompt(currentTitle, currentParagraphs, missingWords, currentWordCount, langCode) {
+function buildReadingContinuationPrompt(lastParagraph, missingWords, wordsNeeded, langCode) {
   const langName = getLangName(langCode);
+  const targetAdd = Math.max(180, wordsNeeded + 80);
   const missingBlock = missingWords.length
-    ? `MISSING WORDS THAT MUST BE ADDED NATURALLY:\n${missingWords
+    ? `REQUIRED WORDS TO WEAVE IN NATURALLY:\n${missingWords
         .map((w, i) => `${i + 1}. "${w.word}"${w.pos ? ` (${w.pos})` : ""} — meaning: ${w.definition}`)
         .join("\n")}`
-    : "All target words are already present — keep every single one of them in the expanded version.";
+    : "Deepen the discussion and conclude the article smoothly.";
 
-  return `You are revising an academic reading passage in ${langName}.
-The current draft is ${currentWordCount} words long, which is too short or missing required vocabulary words.
+  return `Continue the academic reading passage in ${langName} seamlessly from the paragraph below.
 
-TASK:
-1. Expand and deepen the passage below so the final version is strictly between 750 and 950 words (MUST be at least 650 words).
-2. Keep ALL existing vocabulary words from the draft AND naturally weave in every missing word listed below with clear context clues.
-3. Maintain the exact same format:
-   - First line: TITLE: ${currentTitle}
-   - Blank line, followed by 6 to 8 well-developed paragraphs of pure prose.
-   - No bolding, no asterisks, no bullet points, no meta-commentary.
+RULES:
+1. Write 2–3 new continuation paragraphs totaling about ${targetAdd} words.
+2. Do NOT repeat the title or rewrite earlier paragraphs—output ONLY the new continuation paragraphs.
+3. Naturally incorporate every required word listed below in clear context.
+4. No bolding, no asterisks, no bullet points, no meta-commentary.
 
 ${missingBlock}
 
-CURRENT DRAFT:
-${currentParagraphs.join("\n\n")}`;
+PREVIOUS PARAGRAPH:
+${lastParagraph}`;
 }
 
-async function callGeminiApi(prompt, apiKey) {
+// Smart Gemini API caller with working-model cache + optional JSON mode
+async function callGeminiApi(prompt, apiKey, { maxOutputTokens = 2048, jsonMode = false } = {}) {
   let lastError = "Could not reach Gemini API.";
 
-  for (const model of GEMINI_FREE_MODELS) {
+  // Put the last known working model first so we don't waste time retrying dead ones
+  const modelsToTry = cachedWorkingGeminiModel
+    ? [cachedWorkingGeminiModel, ...GEMINI_FREE_MODELS.filter((m) => m !== cachedWorkingGeminiModel)]
+    : GEMINI_FREE_MODELS;
+
+  const generationConfig = { maxOutputTokens };
+  if (jsonMode) {
+    generationConfig.responseMimeType = "application/json";
+  }
+
+  for (const model of modelsToTry) {
     try {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
         apiKey
@@ -2115,9 +2144,7 @@ async function callGeminiApi(prompt, apiKey) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: {
-            maxOutputTokens: 4096
-          }
+          generationConfig
         })
       });
 
@@ -2132,6 +2159,9 @@ async function callGeminiApi(prompt, apiKey) {
         if (res.status === 401 || res.status === 403) {
           throw new Error(`API key rejected (${msg}).`);
         }
+        if (model === cachedWorkingGeminiModel) {
+          cachedWorkingGeminiModel = null;
+        }
         continue;
       }
 
@@ -2141,6 +2171,7 @@ async function callGeminiApi(prompt, apiKey) {
         .trim();
 
       if (text) {
+        cachedWorkingGeminiModel = model;
         return { text, model };
       }
       lastError = `${model} returned an empty response.`;
@@ -2220,41 +2251,36 @@ async function generateReadingPassage() {
       state.readingStyle === "sat" ? "Academic Reading Passage" : "Scientific Reading Passage";
 
     const prompt = buildReadingPrompt(words, state.readingStyle, state.readingTopic.trim(), langCode);
-    let { text, model } = await callGeminiApi(prompt, apiKey);
+    let { text, model } = await callGeminiApi(prompt, apiKey, { maxOutputTokens: 2500 });
     let { title, paragraphs } = parseGeneratedReading(text, fallbackTitle);
 
     if (!paragraphs.length) {
       throw new Error("The AI returned an empty passage. Please try generating again.");
     }
 
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      const currentCount = countPassageWords(paragraphs, langCode);
-      const { counts } = analyzeAndHighlightPassage(paragraphs, words);
-      const missingWords = words.filter((w) => (counts[w.id] || 0) === 0);
+    // Fast append-only pass if under 600 words or missing any daily word
+    const currentCount = countPassageWords(paragraphs, langCode);
+    const { counts } = analyzeAndHighlightPassage(paragraphs, words);
+    const missingWords = words.filter((w) => (counts[w.id] || 0) === 0);
 
-      if (currentCount >= 600 && missingWords.length === 0) {
-        break;
-      }
-
+    if (currentCount < 600 || missingWords.length > 0) {
       state.readingStatusMsg =
         currentCount < 600
-          ? `Expanding passage to 600+ words (${currentCount} so far)...`
-          : `Weaving in ${missingWords.length} remaining word(s)...`;
+          ? `Adding continuation paragraphs (${currentCount} words so far)...`
+          : `Adding ${missingWords.length} remaining word(s)...`;
       renderStudyStage();
 
-      const expandPrompt = buildReadingExpansionPrompt(
-        title,
-        paragraphs,
+      const contPrompt = buildReadingContinuationPrompt(
+        paragraphs[paragraphs.length - 1],
         missingWords,
-        currentCount,
+        Math.max(0, 620 - currentCount),
         langCode
       );
-      const expanded = await callGeminiApi(expandPrompt, apiKey);
-      const parsedExpanded = parseGeneratedReading(expanded.text, title);
-      if (parsedExpanded.paragraphs.length) {
-        title = parsedExpanded.title || title;
-        paragraphs = parsedExpanded.paragraphs;
-        model = expanded.model || model;
+      const cont = await callGeminiApi(contPrompt, apiKey, { maxOutputTokens: 900 });
+      const parsedCont = parseGeneratedReading(cont.text, "");
+      if (parsedCont.paragraphs.length) {
+        paragraphs = [...paragraphs, ...parsedCont.paragraphs];
+        model = cont.model || model;
       }
     }
 
@@ -2868,7 +2894,7 @@ function renderStep3(w, total) {
   bindNavButtons();
 }
 
-// STEP 4: Questions (One-at-a-Time Generation, SAT Style & Default Modes + Translate Button)
+// STEP 4: Questions (Fast One-at-a-Time Generation, SAT Style & Default Modes + Translate Button)
 function renderStep4(w, todayWords, allCheckedWords) {
   const wordLang = resolveWordLang(w.word, w.fileLang);
   const isEnglish = wordLang === "en";
@@ -3563,10 +3589,6 @@ function highlightTargetWord(sentence, word, langCode = "en") {
   const safeSentence = escapeHtml(sentence);
   const regex = buildWordMatchRegex(word, langCode, true);
   return safeSentence.replace(regex, `<span class="highlight-word">$1</span>`);
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function shuffleArray(arr) {
