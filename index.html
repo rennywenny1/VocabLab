@@ -3,18 +3,17 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VocabLab — 4-Step Vocabulary Trainer</title>
+  <title>VocabLab</title>
   <link rel="stylesheet" href="project.css" />
   <!-- PDF.js for reading uploaded PDF files directly in the browser -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 </head>
 <body>
   <div class="app-shell">
-    <!-- Sidebar: Account, File Library, Daily Queue & Enrichment -->
+    <!-- Sidebar: Account, File Library, Daily Queue, Translation & AI Reading -->
     <aside class="sidebar">
       <div class="brand">
         <h1>VocabLab</h1>
-        <p>4-Step PDF Vocabulary Trainer</p>
       </div>
 
       <section class="panel auth-panel">
@@ -37,6 +36,31 @@
 
       <section class="panel">
         <h2>1. Upload Word Lists</h2>
+
+        <div class="field-row">
+          <label for="uploadLangSelect" class="small-note muted-text">Word list language:</label>
+          <select id="uploadLangSelect" class="select-input">
+            <option value="en" selected>English</option>
+            <option value="auto">Auto-detect</option>
+            <option value="ko">Korean (한국어)</option>
+            <option value="it">Italian (Italiano)</option>
+            <option value="es">Spanish (Español)</option>
+            <option value="fr">French (Français)</option>
+            <option value="de">German (Deutsch)</option>
+            <option value="ja">Japanese (日本語)</option>
+            <option value="zh">Chinese (中文)</option>
+            <option value="ar">Arabic (العربية)</option>
+            <option value="ru">Russian (Русский)</option>
+            <option value="pt">Portuguese (Português)</option>
+            <option value="tr">Turkish (Türkçe)</option>
+            <option value="nl">Dutch (Nederlands)</option>
+            <option value="pl">Polish (Polski)</option>
+            <option value="el">Greek (Ελληνικά)</option>
+            <option value="sv">Swedish (Svenska)</option>
+            <option value="hi">Hindi (हिन्दी)</option>
+          </select>
+        </div>
+
         <div id="uploadBox" class="upload-box" role="button" tabindex="0">
           <span class="upload-icon">+</span>
           <span>Click or drop PDF / TXT file(s)</span>
@@ -82,7 +106,7 @@
             max="250"
             value="15"
           />
-          <button id="applyDailyLimitBtn" class="btn btn-ghost" type="button">Set</button>
+          <button id="applyDailyLimitBtn" class="btn btn-ghost btn-sm" type="button">Set</button>
         </div>
 
         <div id="queueBreakdown" class="queue-breakdown">
@@ -107,8 +131,23 @@
 
       <section class="panel">
         <h2>4. Translation &amp; Context</h2>
+        <div class="field-row">
+          <label for="targetLangSelect" class="small-note muted-text">Translate into:</label>
+          <select id="targetLangSelect" class="select-input">
+            <option value="tr" selected>Turkish (Türkçe)</option>
+            <option value="en">English</option>
+            <option value="es">Spanish (Español)</option>
+            <option value="it">Italian (Italiano)</option>
+            <option value="ko">Korean (한국어)</option>
+            <option value="fr">French (Français)</option>
+            <option value="de">German (Deutsch)</option>
+            <option value="ja">Japanese (日本語)</option>
+            <option value="ar">Arabic (العربية)</option>
+            <option value="ru">Russian (Русский)</option>
+          </select>
+        </div>
         <p class="muted-text small-note">
-          Uses Google Translate (Turkish) &amp; Free Dictionary automatically to fetch IPA, translations, and contextual examples. No API key required.
+          Fetches translations, pronunciation/romanization, and contextual examples automatically.
         </p>
         <button id="enrichBtn" class="btn btn-primary full-width" type="button">
           Enrich Today's Words
@@ -118,26 +157,52 @@
         </button>
         <div id="enrichStatus" class="status-text"></div>
       </section>
+
+      <section class="panel">
+        <h2>5. AI Reading Setup</h2>
+        <p class="muted-text small-note">
+          Paste your free Gemini API key from Google AI Studio to generate 800+ word passages in Step 5. Saved privately to your account.
+        </p>
+        <div class="api-key-row">
+          <input
+            type="password"
+            id="geminiApiKeyInput"
+            class="text-input"
+            placeholder="Paste Gemini API key..."
+            autocomplete="off"
+          />
+          <button id="toggleApiKeyBtn" class="btn btn-ghost btn-sm" type="button" title="Show or hide key">Show</button>
+        </div>
+        <div class="api-key-actions">
+          <button id="saveApiKeyBtn" class="btn btn-primary btn-sm" type="button">Save Key</button>
+          <button id="clearApiKeyBtn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+        </div>
+        <div id="apiKeyStatus" class="status-text"></div>
+      </section>
     </aside>
 
     <!-- Main Study Workspace -->
     <main class="workspace">
-      <header class="stepper">
-        <button class="step-tab active" data-step="1" type="button">
+      <header class="stepper" role="tablist" aria-label="Study steps">
+        <button class="step-tab active" data-step="1" type="button" role="tab">
           <span class="step-num">1</span>
           <span>Introduce</span>
         </button>
-        <button class="step-tab" data-step="2" type="button">
+        <button class="step-tab" data-step="2" type="button" role="tab">
           <span class="step-num">2</span>
           <span>Flashcards</span>
         </button>
-        <button class="step-tab" data-step="3" type="button">
+        <button class="step-tab" data-step="3" type="button" role="tab">
           <span class="step-num">3</span>
           <span>Write It</span>
         </button>
-        <button class="step-tab" data-step="4" type="button">
+        <button class="step-tab" data-step="4" type="button" role="tab">
           <span class="step-num">4</span>
           <span>SAT Context</span>
+        </button>
+        <button class="step-tab" data-step="5" type="button" role="tab">
+          <span class="step-num">5</span>
+          <span>Reading</span>
         </button>
       </header>
 
@@ -153,6 +218,8 @@
       </section>
     </main>
   </div>
+
+  <div id="voiceToast" class="voice-toast hidden" role="status" aria-live="polite"></div>
 
   <script type="module" src="project.js"></script>
 </body>
