@@ -64,6 +64,8 @@ const SETTINGS_KEY = "vocablab_settings_v2";
 const SESSION_KEY = "vocablab_daily_session_v3";
 const STREAK_KEY = "vocablab_streak_v1";
 
+const MIN_DAILY_WORDS = 10;
+
 const GEMINI_FREE_MODELS = [
   "gemini-3.5-flash-lite",
   "gemini-3.8-flash",
@@ -266,6 +268,9 @@ const nudgeBannerTextEl = document.getElementById("nudgeBannerText");
 const nudgeStartBtn = document.getElementById("nudgeStartBtn");
 const dismissNudgeBtn = document.getElementById("dismissNudgeBtn");
 
+const minWordsModalEl = document.getElementById("minWordsModal");
+const closeMinWordsModalBtn = document.getElementById("closeMinWordsModalBtn");
+
 const uploadLangSelect = document.getElementById("uploadLangSelect");
 const uploadBox = document.getElementById("uploadBox");
 const pdfUpload = document.getElementById("pdfUpload");
@@ -294,6 +299,15 @@ const studyStageEl = document.getElementById("studyStage");
 const progressBarFill = document.getElementById("progressBarFill");
 const progressText = document.getElementById("progressText");
 const stepTabs = document.querySelectorAll(".step-tab");
+
+// ---------- Minimum Daily Words Modal Helpers ----------
+function showMinWordsPopup() {
+  minWordsModalEl?.classList.remove("hidden");
+}
+
+function hideMinWordsPopup() {
+  minWordsModalEl?.classList.add("hidden");
+}
 
 // ---------- Daily Streak Logic ----------
 function normalizeStreak() {
@@ -983,7 +997,9 @@ function updateAuthUI(user) {
 }
 
 function syncSettingsInputs() {
-  if (dailyLimitInput) dailyLimitInput.value = state.settings.dailyLimit || 15;
+  const safeLimit = Math.max(MIN_DAILY_WORDS, Number(state.settings.dailyLimit) || 15);
+  state.settings.dailyLimit = safeLimit;
+  if (dailyLimitInput) dailyLimitInput.value = safeLimit;
   if (targetLangSelect) targetLangSelect.value = state.settings.targetLang || "tr";
   if (geminiApiKeyInput) geminiApiKeyInput.value = state.settings.geminiApiKey || "";
   if (state.settings.geminiApiKey) {
@@ -1030,14 +1046,18 @@ onAuthStateChanged(auth, async (user) => {
     });
 
     const cloudSettings = cloudData.settings || {};
+    const parsedCloudLimit = Number(cloudSettings.dailyLimit);
     state.settings = {
       dailyLimit:
-        Number.isInteger(cloudSettings.dailyLimit) && cloudSettings.dailyLimit >= 1
-          ? cloudSettings.dailyLimit
-          : localSettingsBeforeSync.dailyLimit || 15,
+        Number.isInteger(parsedCloudLimit) && parsedCloudLimit >= MIN_DAILY_WORDS
+          ? parsedCloudLimit
+          : Math.max(MIN_DAILY_WORDS, localSettingsBeforeSync.dailyLimit || 15),
       targetLang: cloudSettings.targetLang || localSettingsBeforeSync.targetLang || "tr",
       geminiApiKey: cloudSettings.geminiApiKey || localSettingsBeforeSync.geminiApiKey || ""
     };
+    if (parsedCloudLimit < MIN_DAILY_WORDS) {
+      shouldPushToCloud = true;
+    }
     if (!cloudSettings.geminiApiKey && localSettingsBeforeSync.geminiApiKey) {
       shouldPushToCloud = true;
     }
@@ -1056,8 +1076,6 @@ onAuthStateChanged(auth, async (user) => {
     normalizeStreak();
 
     syncSettingsInputs();
-
-    const needsRandomMigration = !cloudData.dailySession?.randomPicked;
 
     if (cloudData.dailySession?.date === getLocalDateStr(0)) {
       state.dailySession = {
@@ -1080,7 +1098,7 @@ onAuthStateChanged(auth, async (user) => {
     state.selectedReadingWordId = null;
 
     state.friendCode = await ensureFriendCodeForUser(user, cloudData.friendCode || "");
-    syncDailySession({ rebalanceNew: needsRandomMigration });
+    syncDailySession();
     renderAll();
     startSocialLoops();
 
@@ -1469,8 +1487,11 @@ function init() {
 
   try {
     const savedSettings = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
-    if (Number.isInteger(savedSettings.dailyLimit) && savedSettings.dailyLimit >= 1) {
-      state.settings.dailyLimit = savedSettings.dailyLimit;
+    const parsedLimit = Number(savedSettings.dailyLimit);
+    if (Number.isInteger(parsedLimit) && parsedLimit >= MIN_DAILY_WORDS) {
+      state.settings.dailyLimit = parsedLimit;
+    } else {
+      state.settings.dailyLimit = Math.max(MIN_DAILY_WORDS, state.settings.dailyLimit || 15);
     }
     if (savedSettings.targetLang && LANGUAGES[savedSettings.targetLang]) {
       state.settings.targetLang = savedSettings.targetLang;
@@ -1506,7 +1527,7 @@ function init() {
 
   syncSettingsInputs();
   bindEvents();
-  syncDailySession({ rebalanceNew: !state.dailySession.randomPicked });
+  syncDailySession();
   renderAll();
 }
 
@@ -1545,7 +1566,7 @@ function getAllCheckedFileWords() {
     );
 }
 
-// ---------- Daily Queue Builder ----------
+// ---------- Daily Queue Builder (Additions-Only) ----------
 function getCheckedSignature() {
   return state.files
     .filter((f) => f && f.checked)
@@ -1569,26 +1590,12 @@ function buildIndependentStepOrders(items) {
   };
 }
 
-function hasValidStepOrders(stepOrders, items) {
-  if (!stepOrders) return false;
-  const expectedKeys = new Set(items.map((it) => `${it.fileId}::${it.wordId}`));
-  for (const step of [2, 3, 4]) {
-    const arr = stepOrders[step];
-    if (!Array.isArray(arr) || arr.length !== items.length) return false;
-    for (const it of arr) {
-      if (!expectedKeys.has(`${it.fileId}::${it.wordId}`)) return false;
-    }
-  }
-  return true;
-}
-
-function syncDailySession({ forceReshuffle = false, rebalanceNew = false } = {}) {
+function syncDailySession({ forceReshuffle = false } = {}) {
   const today = getLocalDateStr(0);
   const checkedSig = getCheckedSignature();
   const checkedFileIds = new Set(state.files.filter((f) => f.checked).map((f) => f.id));
 
   const isNewDay = state.dailySession.date !== today;
-  const filesChanged = state.dailySession.checkedSignature !== checkedSig;
 
   if (isNewDay) {
     state.dailySession = createEmptyDailySession(today);
@@ -1600,19 +1607,10 @@ function syncDailySession({ forceReshuffle = false, rebalanceNew = false } = {})
     sentNudgesToday.clear();
   }
 
-  let existingItems = (state.dailySession.items || []).filter((item) => {
+  const existingItems = (state.dailySession.items || []).filter((item) => {
     if (!checkedFileIds.has(item.fileId)) return false;
     return Boolean(findWordRef(item.fileId, item.wordId));
   });
-
-  if (filesChanged || rebalanceNew) {
-    existingItems = existingItems.filter((item) => {
-      if (item.source !== "new") return true;
-      const w = findWordRef(item.fileId, item.wordId);
-      const srs = ensureSrs(w);
-      return srs.lastStudiedDate === today;
-    });
-  }
 
   const inSessionKeys = new Set(existingItems.map((it) => `${it.fileId}::${it.wordId}`));
 
@@ -1642,39 +1640,36 @@ function syncDailySession({ forceReshuffle = false, rebalanceNew = false } = {})
     }
   }
 
-  const limit = Math.max(1, Number(state.settings.dailyLimit) || 15);
-  const currentNewItems = existingItems.filter((it) => it.source === "new");
-
-  if (currentNewItems.length > limit) {
-    let excess = currentNewItems.length - limit;
-    for (let i = existingItems.length - 1; i >= 0 && excess > 0; i--) {
-      const it = existingItems[i];
-      if (it.source !== "new") continue;
-      const w = findWordRef(it.fileId, it.wordId);
-      if (ensureSrs(w).lastStudiedDate !== today) {
-        existingItems.splice(i, 1);
-        excess--;
-      }
-    }
-  }
-
-  const remainingNewSlots = Math.max(0, limit - existingItems.filter((it) => it.source === "new").length);
+  const limit = Math.max(MIN_DAILY_WORDS, Number(state.settings.dailyLimit) || 15);
+  const remainingNewSlots = Math.max(
+    0,
+    limit - existingItems.filter((it) => it.source === "new").length
+  );
   const pickedNew = smartShuffleItems(newCandidates).slice(0, remainingNewSlots);
 
   const newlyAdded = smartShuffleItems([...dueToAdd, ...pickedNew]);
   const combined = [...existingItems, ...newlyAdded];
 
-  const needsNewStepOrders =
-    forceReshuffle ||
-    isNewDay ||
-    filesChanged ||
-    dueToAdd.length > 0 ||
-    pickedNew.length > 0 ||
-    !hasValidStepOrders(state.dailySession.stepOrders, combined);
+  let stepOrders;
+  if (forceReshuffle || isNewDay || !state.dailySession.stepOrders) {
+    stepOrders = buildIndependentStepOrders(combined);
+  } else {
+    const validKeySet = new Set(combined.map((it) => `${it.fileId}::${it.wordId}`));
+    stepOrders = { 2: [], 3: [], 4: [] };
 
-  const stepOrders = needsNewStepOrders
-    ? buildIndependentStepOrders(combined)
-    : state.dailySession.stepOrders;
+    for (const step of [2, 3, 4]) {
+      const prevOrder = Array.isArray(state.dailySession.stepOrders[step])
+        ? state.dailySession.stepOrders[step].filter((it) =>
+            validKeySet.has(`${it.fileId}::${it.wordId}`)
+          )
+        : [];
+      const prevKeys = new Set(prevOrder.map((it) => `${it.fileId}::${it.wordId}`));
+      const additionsForStep = smartShuffleItems(
+        combined.filter((it) => !prevKeys.has(`${it.fileId}::${it.wordId}`))
+      );
+      stepOrders[step] = [...prevOrder, ...additionsForStep];
+    }
+  }
 
   state.dailySession = {
     date: today,
@@ -1765,6 +1760,11 @@ function bindEvents() {
   googleSignInBtn?.addEventListener("click", signInWithGoogle);
   signOutBtn?.addEventListener("click", signOutUser);
 
+  closeMinWordsModalBtn?.addEventListener("click", hideMinWordsPopup);
+  minWordsModalEl?.addEventListener("click", (e) => {
+    if (e.target === minWordsModalEl) hideMinWordsPopup();
+  });
+
   copyFriendCodeBtn?.addEventListener("click", async () => {
     if (!state.friendCode) return;
     try {
@@ -1843,7 +1843,18 @@ function bindEvents() {
   loadDemoBtn?.addEventListener("click", loadSampleDeck);
 
   const applyDailyGoal = () => {
-    const val = Math.max(1, Math.min(250, parseInt(dailyLimitInput.value, 10) || 15));
+    const rawVal = parseInt(dailyLimitInput.value, 10);
+    if (!Number.isNaN(rawVal) && rawVal < MIN_DAILY_WORDS) {
+      dailyLimitInput.value = MIN_DAILY_WORDS;
+      state.settings.dailyLimit = MIN_DAILY_WORDS;
+      syncDailySession();
+      renderAll();
+      setStatus(`Daily new words set to ${MIN_DAILY_WORDS}.`);
+      showMinWordsPopup();
+      return;
+    }
+
+    const val = Math.max(MIN_DAILY_WORDS, Math.min(250, rawVal || 15));
     dailyLimitInput.value = val;
     state.settings.dailyLimit = val;
     syncDailySession();
@@ -1922,6 +1933,11 @@ function bindEvents() {
   });
 
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && minWordsModalEl && !minWordsModalEl.classList.contains("hidden")) {
+      hideMinWordsPopup();
+      return;
+    }
+
     const tag = document.activeElement?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
@@ -2041,7 +2057,7 @@ function loadSampleDeck() {
   };
 
   state.files.push(demoFile);
-  syncDailySession({ rebalanceNew: true });
+  syncDailySession();
   state.currentIndex = 0;
   renderAll();
   setUploadStatus("Loaded Sample SAT File (5 words).");
@@ -2097,7 +2113,7 @@ async function processUploadedFiles(uploadedFiles) {
 
   if (pdfUpload) pdfUpload.value = "";
   if (addedAny) {
-    syncDailySession({ rebalanceNew: true });
+    syncDailySession();
     state.currentIndex = 0;
     state.isFlipped = false;
     renderAll();
@@ -3277,7 +3293,7 @@ function renderFileList() {
     cb.addEventListener("change", () => {
       const target = state.files.find((f) => f.id === cb.dataset.fileId);
       if (target) target.checked = cb.checked;
-      syncDailySession({ rebalanceNew: true });
+      syncDailySession();
       state.currentIndex = 0;
       state.isFlipped = false;
       renderAll();
@@ -3298,7 +3314,7 @@ function renderFileList() {
   fileListEl.querySelectorAll(".delete-file-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.files = state.files.filter((f) => f.id !== btn.dataset.deleteId);
-      syncDailySession({ rebalanceNew: true });
+      syncDailySession();
       state.currentIndex = 0;
       state.isFlipped = false;
       renderAll();
