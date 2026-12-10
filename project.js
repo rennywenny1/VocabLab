@@ -1172,6 +1172,8 @@ function speakWithBrowserFallback(wordText, langCode) {
 }
 
 function playAudioUrl(url, onFallback) {
+  stopCurrentPlayback();
+
   const audio = document.createElement("audio");
   audio.setAttribute("referrerpolicy", "no-referrer");
   audio.preload = "auto";
@@ -1182,13 +1184,25 @@ function playAudioUrl(url, onFallback) {
   const triggerFallback = () => {
     if (fellBack) return;
     fellBack = true;
+    if (activeTtsAudio === audio) {
+      activeTtsAudio = null;
+    }
     if (typeof onFallback === "function") onFallback();
+  };
+
+  audio.onended = () => {
+    if (activeTtsAudio === audio) {
+      activeTtsAudio = null;
+    }
   };
 
   audio.onerror = triggerFallback;
   const playPromise = audio.play();
   if (playPromise && typeof playPromise.catch === "function") {
     playPromise.catch(triggerFallback);
+  }
+}
+
   }
 }
 
@@ -1271,18 +1285,6 @@ async function synthesizeGeminiSentenceAudio(sentenceText, langCode, apiKey) {
         (p) => p?.inlineData?.data && String(p?.inlineData?.mimeType || "").startsWith("audio/")
       );
 
-      if (audioPart?.inlineData?.data) {
-        cachedWorkingTtsModel = model;
-        const mimeType = audioPart.inlineData.mimeType || "audio/wav";
-        const blob = base64ToBlob(audioPart.inlineData.data, mimeType);
-        return URL.createObjectURL(blob);
-      }
-    } catch (_) {}
-  }
-
-  return null;
-}
-
 // Sentence pronunciation: uses Gemini TTS when API key is available, cached in memory, with browser fallback
 async function speakSentence(sentenceText, fileLang = "en", buttonEl = null) {
   const cleanText = String(sentenceText || "").trim();
@@ -1316,7 +1318,25 @@ async function speakSentence(sentenceText, fileLang = "en", buttonEl = null) {
 
   try {
     const audioUrl = await synthesizeGeminiSentenceAudio(cleanText, langCode, apiKey);
+    stopCurrentPlayback();
     if (audioUrl) {
+      sentenceAudioCache.set(cacheKey, audioUrl);
+      playAudioUrl(audioUrl, () => speakWithBrowserFallback(cleanText, langCode));
+    } else {
+      speakWithBrowserFallback(cleanText, langCode);
+    }
+  } catch (_) {
+    stopCurrentPlayback();
+    speakWithBrowserFallback(cleanText, langCode);
+  } finally {
+    inflightSentenceAudio.delete(cacheKey);
+    if (buttonEl) {
+      buttonEl.disabled = false;
+      buttonEl.title = prevTitle || "Pronounce sentence";
+    }
+  }
+}
+
       sentenceAudioCache.set(cacheKey, audioUrl);
       playAudioUrl(audioUrl, () => speakWithBrowserFallback(cleanText, langCode));
     } else {
