@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VocabLab</title>
+  <title>VocabLab!</title>
   <link rel="stylesheet" href="project.css" />
   <!-- PDF.js for reading uploaded PDF files directly in the browser -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
@@ -13,7 +13,7 @@
     <!-- Sidebar: Account, Friends, File Library, Daily Queue, Translation & AI Setup -->
     <aside class="sidebar">
       <div class="brand">
-        <h1>VocabLab</h1>
+        <h1>VocabLab!</h1>
         <div
           id="streakBadge"
           class="streak-badge unlit"
@@ -111,20 +111,17 @@
         <div id="uploadBox" class="upload-box" role="button" tabindex="0">
           <span class="upload-icon">+</span>
           <span>Click or drop PDF / TXT file(s)</span>
-          <small>2 columns only: <strong>Words</strong> on the left under "Words", <strong>Definitions</strong> on the right under "Definitions"</small>
+          <small>2 columns only: <strong>WORDS</strong> on the left, <strong>DEFINITIONS</strong> on the right</small>
         </div>
         <p class="muted-text small-note" style="margin-top:8px;">
-          <strong>Format disclaimer:</strong> Only clean word-and-definition files are accepted. Put words on the left under <strong>Words</strong> and definitions on the right under <strong>Definitions</strong>, with nothing else on the file (no numbers before words, extra columns, or notes).
+          <strong>Format:</strong> Upload a 2-column PDF/TXT with <strong>WORDS</strong> on the left and <strong>DEFINITIONS</strong> on the right (no numbers or extra notes).
         </p>
         <p class="muted-text small-note" style="margin-bottom:4px;">
-          You can use AI to put them in the correct order by giving it this prompt:
+          Need to format a list? Paste this prompt into an AI:
         </p>
-        <code style="display:block;font-size:0.75rem;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px;margin-bottom:6px;user-select:all;word-break:break-word;">
-          Convert my vocabulary list into a plain two-column format with a Words column on the left (under the heading Words) and a Definitions column on the right (under the heading Definitions). Include ONLY the words and their definitions—remove any numbers before words, parts of speech, examples, extra notes, headers, or footers. Output plain text with no extra commentary.
+        <code style="display:block;font-size:0.75rem;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px;margin-bottom:10px;user-select:all;word-break:break-word;">
+          Put my vocabulary list into a clean 2-column table with WORDS on the left and DEFINITIONS on the right. Include only the words and short definitions—no numbers, examples, or extra text.
         </code>
-        <p class="muted-text small-note" style="margin-bottom:10px;">
-          (sorry for the inconvenience, still under development :P)
-        </p>
         <input
           type="file"
           id="pdfUpload"
