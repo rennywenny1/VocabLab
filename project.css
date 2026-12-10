@@ -94,7 +94,7 @@ select {
 
 .brand h1 {
   margin: 0;
-  font-size: 1.55rem;
+  font-size: 1.82rem;
   font-weight: 800;
   letter-spacing: -0.03em;
   color: var(--primary);
@@ -168,7 +168,7 @@ select {
 
 .panel h2 {
   margin: 0 0 10px;
-  font-size: 0.92rem;
+  font-size: 1.08rem;
   font-weight: 700;
   color: var(--text);
 }
@@ -183,6 +183,24 @@ select {
 
 .panel-header h2 {
   margin: 0;
+}
+
+.sidebar .small-note {
+  font-size: 0.78rem;
+  line-height: 1.4;
+  margin-bottom: 6px;
+}
+
+.sidebar code {
+  display: block !important;
+  font-size: 0.74rem !important;
+  line-height: 1.38 !important;
+  background: var(--surface) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: var(--radius-sm) !important;
+  padding: 6px 8px !important;
+  margin-bottom: 8px !important;
+  color: var(--text-secondary);
 }
 
 .badge {
