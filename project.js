@@ -241,6 +241,9 @@ let state = {
   readingLangOverride: "auto",
   hideReadingHighlights: false,
   selectedReadingWordId: null,
+  lookupTranslatingId: null,
+  isGeneratingQuiz: false,
+  quizError: "",
   readingError: "",
   writeResults: {}, // { [wordId]: { answered, correct, userInput, showHint } }
   satResults: {} // { [wordId]: { answered, selected, correct, options } }
@@ -390,6 +393,9 @@ function toggleHighlightTerm(term, preferredLang = "en") {
 
   if (wordObj) {
     deck.words = deck.words.filter((w) => w.id !== wordObj.id);
+    if (state.selectedReadingWordId === wordObj.id) {
+      state.selectedReadingWordId = null;
+    }
     setUploadStatus(`Removed "${cleanTerm}" from ${deck.name}.`);
   } else {
     const newWord = {
@@ -399,6 +405,7 @@ function toggleHighlightTerm(term, preferredLang = "en") {
       ipa: "",
       definition: `Highlighted in ${getLangName(langCode)} during study`,
       turkish: "",
+      turkishLang: "",
       example: "",
       exampleAiGenerated: false,
       satPassage: "",
@@ -408,6 +415,9 @@ function toggleHighlightTerm(term, preferredLang = "en") {
     };
     ensureSrs(newWord);
     deck.words.push(newWord);
+    if (state.currentStep === 5) {
+      state.selectedReadingWordId = newWord.id;
+    }
     setUploadStatus(`Highlighted "${cleanTerm}" → saved to ${deck.name}.`);
   }
 
@@ -415,6 +425,16 @@ function toggleHighlightTerm(term, preferredLang = "en") {
   window.getSelection()?.removeAllRanges();
   syncDailySession();
   renderAll();
+
+  if (state.currentStep === 5 && state.selectedReadingWordId) {
+    const targetLang = state.settings.targetLang || "tr";
+    const savedObj = state.files
+      .flatMap((f) => (f.words || []).map((w) => ({ ...w, fileId: f.id, fileLang: f.lang || "en" })))
+      .find((w) => w.id === state.selectedReadingWordId);
+    if (savedObj && (!savedObj.turkish || (savedObj.turkishLang && savedObj.turkishLang !== targetLang))) {
+      fetchLookupWordTranslation(savedObj);
+    }
+  }
 }
 
 function evaluateCurrentTextSelection() {
@@ -1080,6 +1100,8 @@ function clearLocalWorkspace() {
   state.satResults = {};
   state.questionTranslations = {};
   state.selectedReadingWordId = null;
+  state.lookupTranslatingId = null;
+  state.quizError = "";
   state.readingError = "";
   state.satError = "";
   cachedWorkingGeminiModel = null;
@@ -2238,6 +2260,7 @@ function loadSampleDeck() {
         ipa: "/dɔːɡˈmæt.ɪk/",
         definition: "Inclined to lay down principles as incontrovertibly true without considering other perspectives.",
         turkish: "dogmatik, bağnaz, katı kurallı",
+        turkishLang: "tr",
         example: "Rather than adopting a dogmatic approach to curriculum design, the professor encouraged students to challenge established theories with new evidence.",
         exampleAiGenerated: true,
         satPassage:
@@ -2253,6 +2276,7 @@ function loadSampleDeck() {
         ipa: "/ɪˈfem.ər.əl/",
         definition: "Lasting for a very short time; transitory.",
         turkish: "kısa ömürlü, geçici",
+        turkishLang: "tr",
         example: "Desert wildflowers are ephemeral, blooming brilliantly after rare rainfall before withering away within a few days.",
         exampleAiGenerated: true,
         satPassage:
@@ -2268,6 +2292,7 @@ function loadSampleDeck() {
         ipa: "/præɡˈmæt.ɪk/",
         definition: "Dealing with things sensibly and realistically based on practical rather than theoretical considerations.",
         turkish: "pragmatik, gerçekçi, faydacı",
+        turkishLang: "tr",
         example: "Facing a tight budget, the city council chose a pragmatic transit upgrade—adding express bus lanes—instead of an experimental monorail.",
         exampleAiGenerated: true,
         satPassage:
@@ -2283,6 +2308,7 @@ function loadSampleDeck() {
         ipa: "/əˈbeɪt/",
         definition: "to decrease in strength or intensity",
         turkish: "azalmak, dinmek, hafiflemek",
+        turkishLang: "tr",
         example: "The rescue team waited at the harbor for the gale-force winds to abate before launching the lifeboats into open water.",
         exampleAiGenerated: true,
         satPassage:
@@ -2298,6 +2324,7 @@ function loadSampleDeck() {
         ipa: "/juːˈbɪk.wɪ.təs/",
         definition: "Present, appearing, or found everywhere.",
         turkish: "her yerde bulunan, yaygın",
+        turkishLang: "tr",
         example: "Once a luxury reserved for corporate executives, smartphones have become ubiquitous across almost every age group and profession.",
         exampleAiGenerated: true,
         satPassage:
@@ -2636,6 +2663,7 @@ function finalizeParsedEntries(rawEntries) {
       ipa: "",
       definition,
       turkish: "",
+      turkishLang: "",
       example: "",
       exampleAiGenerated: false,
       satPassage: "",
@@ -2962,7 +2990,10 @@ async function enrichSingleWordLookup({ ref: w, fileLang }, targetLang) {
         targetLang
       )
         .then(({ translation, romanization }) => {
-          if (!w.turkish && translation) w.turkish = translation;
+          if (!w.turkish && translation) {
+            w.turkish = translation;
+            w.turkishLang = targetLang;
+          }
           if (!w.ipa && romanization && romanization.toLowerCase() !== w.word.toLowerCase()) {
             w.ipa = romanization;
           }
@@ -3243,6 +3274,44 @@ PREVIOUS PARAGRAPH:
 ${lastParagraph}`;
 }
 
+function buildPassageComprehensionPrompt(passageObj, preset) {
+  const langName = passageObj.languageName || getLangName(passageObj.language || "en");
+  const levelRules =
+    preset.id === "beginner"
+      ? "Ask 3 straightforward, literal comprehension questions about clear facts and events explicitly stated in the passage. Keep questions and options simple and beginner-friendly."
+      : preset.id === "intermediate"
+      ? "Ask 4 clear multiple-choice questions covering main idea, supporting details, and direct inference from the passage."
+      : preset.id === "sat"
+      ? "Ask 4 rigorous SAT-style reading comprehension multiple-choice questions testing central claim, textual evidence/reasoning, logical inference, and contextual usage in the passage."
+      : "Ask 4 analytical multiple-choice questions testing main argument/thesis, supporting evidence, nuance/implication, and contextual meaning within the passage.";
+
+  const fullPassageText = (passageObj.paragraphs || []).join("\n\n");
+
+  return `You are a reading comprehension question writer.
+Based ONLY on the reading passage below, write multiple-choice questions in ${langName}.
+
+LEVEL & DIFFICULTY (${preset.label}):
+${levelRules}
+
+STRICT RULES:
+1. Write questions, options, and brief explanations strictly in ${langName}.
+2. Provide 4 options per question ("options": ["...", "...", "...", "..."]) and set "correctIndex" (0, 1, 2, or 3).
+3. Ensure every option uses clean, consistent sentence/phrase casing (do NOT make only the right answer capitalized).
+4. Return ONLY valid JSON array:
+[
+  {
+    "question": "...",
+    "options": ["...", "...", "...", "..."],
+    "correctIndex": 0,
+    "explanation": "..."
+  }
+]
+
+PASSAGE TITLE: ${passageObj.title}
+PASSAGE TEXT:
+${fullPassageText}`;
+}
+
 // Smart Gemini API caller with working-model cache + optional JSON mode
 async function callGeminiApi(prompt, apiKey, { maxOutputTokens = 2048, jsonMode = false } = {}) {
   let lastError = "Could not reach Gemini API.";
@@ -3369,6 +3438,7 @@ async function generateReadingPassage() {
   state.isGeneratingReading = true;
   state.readingStatusMsg = `Generating ${preset.badge} passage...`;
   state.readingError = "";
+  state.quizError = "";
   state.selectedReadingWordId = null;
   renderStudyStage();
 
@@ -3420,7 +3490,9 @@ async function generateReadingPassage() {
       wordCount: countPassageWords(paragraphs, langCode),
       modelUsed: model,
       generatedAt: new Date().toISOString(),
-      wordIdsSignature: getDailyWordIdsSignature()
+      wordIdsSignature: getDailyWordIdsSignature(),
+      questions: [],
+      quizAnswers: {}
     };
 
     saveState();
@@ -3434,15 +3506,154 @@ async function generateReadingPassage() {
   }
 }
 
+async function generatePassageComprehensionQuiz() {
+  const passage = state.dailySession.readingPassage;
+  if (!passage || !Array.isArray(passage.paragraphs) || !passage.paragraphs.length) return;
+
+  const apiKey = (state.settings.geminiApiKey || "").trim();
+  if (!apiKey) {
+    state.quizError = "Add your free Gemini API key in Section 5 of the sidebar to generate comprehension questions.";
+    renderStudyStage();
+    geminiApiKeyInput?.focus();
+    return;
+  }
+
+  const preset = getReadingPreset(passage.style || state.readingStyle, passage.language || "en");
+
+  state.isGeneratingQuiz = true;
+  state.quizError = "";
+  renderStudyStage();
+
+  try {
+    const prompt = buildPassageComprehensionPrompt(passage, preset);
+    const { text } = await callGeminiApi(prompt, apiKey, {
+      maxOutputTokens: 1400,
+      jsonMode: true
+    });
+    const parsed = extractJsonArray(text);
+    if (!parsed || !parsed.length) {
+      throw new Error("Could not parse comprehension questions. Please try again.");
+    }
+
+    const normalizedQuestions = parsed
+      .map((item) => {
+        const qText = String(item?.question || "").trim();
+        const opts = Array.isArray(item?.options)
+          ? item.options.map((o) => String(o || "").trim()).filter(Boolean).slice(0, 4)
+          : [];
+        const rawIdx = Number(item?.correctIndex);
+        const correctIndex =
+          Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < opts.length ? rawIdx : 0;
+        const explanation = String(item?.explanation || "").trim();
+
+        if (!qText || opts.length < 2) return null;
+        return {
+          question: qText,
+          options: opts,
+          correctIndex,
+          explanation
+        };
+      })
+      .filter(Boolean);
+
+    if (!normalizedQuestions.length) {
+      throw new Error("No valid multiple-choice questions returned. Please try again.");
+    }
+
+    passage.questions = normalizedQuestions;
+    passage.quizAnswers = {};
+    saveState();
+  } catch (err) {
+    console.error("Comprehension quiz generation failed:", err);
+    state.quizError = err.message || "Could not generate comprehension questions.";
+  } finally {
+    state.isGeneratingQuiz = false;
+    renderStudyStage();
+  }
+}
+
+async function fetchLookupWordTranslation(wordObj) {
+  if (!wordObj) return;
+  const targetLang = state.settings.targetLang || "tr";
+  const wordLang = resolveWordLang(wordObj.word, wordObj.fileLang);
+
+  state.lookupTranslatingId = wordObj.id;
+  renderStudyStage();
+
+  try {
+    const { translation, romanization } = await fetchGoogleTranslate(
+      wordObj.word,
+      wordObj.pos,
+      wordObj.fileLang === "auto" ? "auto" : wordLang,
+      targetLang
+    );
+
+    const ref = findWordRef(wordObj.fileId, wordObj.id);
+    if (ref) {
+      if (translation) {
+        ref.turkish = translation;
+        ref.turkishLang = targetLang;
+      }
+      if (!ref.ipa && romanization && romanization.toLowerCase() !== ref.word.toLowerCase()) {
+        ref.ipa = romanization;
+      }
+      saveState();
+    }
+  } catch (err) {
+    console.warn("Lookup bar translation failed:", err);
+  } finally {
+    state.lookupTranslatingId = null;
+    renderStudyStage();
+  }
+}
+
+function findStep5LookupWord(wordId, words) {
+  const fromDaily = words.find((w) => w.id === wordId);
+  if (fromDaily) return fromDaily;
+
+  for (const f of state.files) {
+    if (!Array.isArray(f?.words)) continue;
+    const found = f.words.find((w) => w.id === wordId);
+    if (found) {
+      return {
+        ...found,
+        srs: ensureSrs(found),
+        fileName: f.name,
+        fileId: f.id,
+        fileLang: f.lang || "en"
+      };
+    }
+  }
+  return null;
+}
+
 function analyzeAndHighlightPassage(paragraphs, words) {
   const counts = {};
   words.forEach((w) => {
     counts[w.id] = 0;
   });
 
-  const sortedWords = [...words].sort((a, b) => b.word.length - a.word.length);
+  const extraHighlightWords = [];
+  const seenIds = new Set(words.map((w) => w.id));
+  for (const f of state.files) {
+    if (!f?.isHighlightsDeck || !Array.isArray(f.words)) continue;
+    for (const hw of f.words) {
+      if (!hw?.word || seenIds.has(hw.id)) continue;
+      seenIds.add(hw.id);
+      extraHighlightWords.push({
+        ...hw,
+        fileId: f.id,
+        fileLang: f.lang || "en",
+        isUserHighlight: true
+      });
+    }
+  }
 
-  const matchers = sortedWords.map((w) => {
+  const allMatchableWords = [...words, ...extraHighlightWords].sort(
+    (a, b) => b.word.length - a.word.length
+  );
+
+  const matchers = allMatchableWords.map((w) => {
     const langCode = resolveWordLang(w.word, w.fileLang);
     return {
       wordObj: w,
@@ -3461,8 +3672,16 @@ function analyzeAndHighlightPassage(paragraphs, words) {
         const end = start + m[0].length;
         const overlaps = spans.some((s) => !(end <= s.start || start >= s.end));
         if (!overlaps) {
-          spans.push({ start, end, text: m[0], wordId: wordObj.id });
-          counts[wordObj.id] = (counts[wordObj.id] || 0) + 1;
+          spans.push({
+            start,
+            end,
+            text: m[0],
+            wordId: wordObj.id,
+            isUserHighlight: Boolean(wordObj.isUserHighlight)
+          });
+          if (!wordObj.isUserHighlight) {
+            counts[wordObj.id] = (counts[wordObj.id] || 0) + 1;
+          }
         }
         if (m[0].length === 0) regex.lastIndex++;
       }
@@ -3475,7 +3694,10 @@ function analyzeAndHighlightPassage(paragraphs, words) {
     for (const span of spans) {
       out += escapeHtml(para.slice(cursor, span.start));
       const isSelected = state.selectedReadingWordId === span.wordId;
-      out += `<button type="button" class="reading-highlight${isSelected ? " active" : ""}" data-reading-word-id="${escapeHtml(
+      const cls = span.isUserHighlight
+        ? `reading-highlight teal-user-highlight${isSelected ? " active" : ""}`
+        : `reading-highlight${isSelected ? " active" : ""}`;
+      out += `<button type="button" class="${cls}" data-reading-word-id="${escapeHtml(
         span.wordId
       )}">${escapeHtml(span.text)}</button>`;
       cursor = span.end;
@@ -3652,6 +3874,7 @@ function switchStep(step) {
   state.currentIndex = 0;
   state.isFlipped = false;
   state.satError = "";
+  state.quizError = "";
 
   stepTabs.forEach((tab) => {
     tab.classList.toggle("active", Number(tab.dataset.step) === step);
@@ -4439,6 +4662,110 @@ function renderStep4(w, todayWords, allCheckedWords) {
   bindNavButtons();
 }
 
+function renderPassageQuizCard(passage) {
+  const questions = Array.isArray(passage.questions) ? passage.questions : [];
+  const quizAnswers =
+    passage.quizAnswers && typeof passage.quizAnswers === "object" ? passage.quizAnswers : {};
+  const preset = getReadingPreset(passage.style || state.readingStyle, passage.language || "en");
+
+  const answeredCount = questions.filter((_, idx) => Number.isInteger(quizAnswers[idx])).length;
+  const correctCount = questions.filter(
+    (q, idx) => Number.isInteger(quizAnswers[idx]) && quizAnswers[idx] === q.correctIndex
+  ).length;
+
+  const letters = ["a)", "b)", "c)", "d)"];
+
+  const questionsHtml = questions
+    .map((q, qIdx) => {
+      const chosenIdx = quizAnswers[qIdx];
+      const hasAnswered = Number.isInteger(chosenIdx);
+      const isRight = hasAnswered && chosenIdx === q.correctIndex;
+
+      return `
+        <div class="card-section" style="padding-top:14px;border-top:${qIdx === 0 ? "none" : "1px solid var(--border)"};">
+          <p class="sat-prompt" style="margin-bottom:10px;color:var(--text);">
+            ${qIdx + 1}. ${escapeHtml(q.question)}
+          </p>
+          <div class="sat-options">
+            ${q.options
+              .map((opt, oIdx) => {
+                let cls = "sat-option-btn";
+                if (hasAnswered) {
+                  if (oIdx === q.correctIndex) cls += " correct";
+                  else if (oIdx === chosenIdx) cls += " wrong";
+                }
+                return `
+                  <button
+                    class="${cls}"
+                    data-quiz-q="${qIdx}"
+                    data-quiz-opt="${oIdx}"
+                    ${hasAnswered ? "disabled" : ""}
+                    type="button"
+                  >
+                    <span class="sat-option-letter">${letters[oIdx] || `${oIdx + 1})`}</span>
+                    <span>${escapeHtml(opt)}</span>
+                  </button>
+                `;
+              })
+              .join("")}
+          </div>
+          ${
+            hasAnswered
+              ? `<div class="write-feedback ${isRight ? "feedback-correct" : "feedback-wrong"}" style="margin-top:10px;">
+                  ${isRight ? "Correct!" : `Incorrect — right answer: ${escapeHtml(q.options[q.correctIndex] || "")}.`}
+                  ${q.explanation ? ` <span style="display:block;margin-top:4px;font-size:0.86rem;">${escapeHtml(q.explanation)}</span>` : ""}
+                </div>`
+              : ""
+          }
+        </div>
+      `;
+    })
+    .join("");
+
+  return `
+    <article id="passageQuizCard" class="study-card">
+      <div class="sat-header-row" style="margin-bottom:10px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <h3 style="margin:0;font-size:1.15rem;">Passage Comprehension</h3>
+          <span class="sat-tag">${escapeHtml(preset.badge)}</span>
+          ${
+            questions.length
+              ? `<span class="schedule-pill">Score: ${correctCount} / ${questions.length} (${answeredCount} answered)</span>`
+              : ""
+          }
+        </div>
+        <button id="generateQuizBtn" class="btn btn-secondary btn-sm" type="button" ${
+          state.isGeneratingQuiz ? "disabled" : ""
+        }>
+          ${
+            state.isGeneratingQuiz
+              ? "Generating Questions..."
+              : questions.length
+              ? "Regenerate Questions"
+              : "Generate Questions"
+          }
+        </button>
+      </div>
+
+      ${
+        state.quizError
+          ? `<div class="write-feedback feedback-wrong" style="margin-top:0;margin-bottom:12px;">${escapeHtml(
+              state.quizError
+            )}</div>`
+          : ""
+      }
+
+      ${
+        questions.length
+          ? questionsHtml
+          : `<p class="muted-text" style="margin:0;">
+              Click <strong>Generate Questions</strong> to create ${escapeHtml(preset.badge.toLowerCase())} multiple-choice questions about this passage.
+            </p>`
+      }
+    </article>
+  `;
+}
+
 // STEP 5: Level-Scaled AI Reading Passage
 function renderStep5(words) {
   const passage = state.dailySession.readingPassage;
@@ -4482,9 +4809,14 @@ function renderStep5(words) {
   }
 
   const selectedWord = state.selectedReadingWordId
-    ? words.find((w) => w.id === state.selectedReadingWordId)
+    ? findStep5LookupWord(state.selectedReadingWordId, words)
     : null;
-  const targetLangName = getLangName(state.settings.targetLang || "tr");
+  const targetLang = state.settings.targetLang || "tr";
+  const targetLangName = getLangName(targetLang);
+  const isTranslatingLookup = Boolean(selectedWord && state.lookupTranslatingId === selectedWord.id);
+  const hasCurrentLangTranslation = Boolean(
+    selectedWord?.turkish && (!selectedWord.turkishLang || selectedWord.turkishLang === targetLang)
+  );
 
   const lookupBarHtml = selectedWord
     ? `
@@ -4495,15 +4827,24 @@ function renderStep5(words) {
             ${selectedWord.pos ? `<span class="pos-pill">(${escapeHtml(selectedWord.pos)})</span>` : ""}
             ${selectedWord.ipa ? `<span class="muted-text" style="font-size:0.86rem;">${escapeHtml(selectedWord.ipa)}</span>` : ""}
             <button id="lookupSpeakBtn" class="speak-btn" style="width:32px;height:32px;font-size:0.95rem;" title="Pronounce word" type="button">🔊</button>
+            <button id="lookupTranslateBtn" class="btn btn-secondary btn-sm" type="button" ${
+              isTranslatingLookup ? "disabled" : ""
+            }>
+              ${isTranslatingLookup ? "Translating..." : `Translate (${escapeHtml(targetLangName)})`}
+            </button>
           </div>
           <button id="closeLookupBtn" class="btn btn-ghost btn-sm" type="button">✕</button>
         </div>
         <p class="lookup-meaning">${escapeHtml(selectedWord.definition)}</p>
-        ${
-          selectedWord.turkish
-            ? `<p class="lookup-translation">${escapeHtml(targetLangName)}: ${escapeHtml(selectedWord.turkish)}</p>`
-            : ""
-        }
+        <p class="lookup-translation">
+          ${
+            isTranslatingLookup
+              ? `Translating into ${escapeHtml(targetLangName)}...`
+              : hasCurrentLangTranslation
+              ? `${escapeHtml(targetLangName)}: ${escapeHtml(selectedWord.turkish)}`
+              : `No ${escapeHtml(targetLangName)} translation yet — click Translate above.`
+          }
+        </p>
       </div>
     `
     : "";
@@ -4626,6 +4967,8 @@ function renderStep5(words) {
             </div>
           </article>
 
+          ${renderPassageQuizCard(passage)}
+
           <div class="usage-tracker-card">
             <div class="usage-tracker-header">
               <span class="section-label" style="margin:0;">Daily Word Tracker (Click any word for definition &amp; pronunciation)</span>
@@ -4703,29 +5046,64 @@ function renderStep5(words) {
     if (selectedWord) speakWord(selectedWord.word, selectedWord.fileLang);
   });
 
+  document.getElementById("lookupTranslateBtn")?.addEventListener("click", () => {
+    if (selectedWord) fetchLookupWordTranslation(selectedWord);
+  });
+
   document.getElementById("closeLookupBtn")?.addEventListener("click", () => {
     state.selectedReadingWordId = null;
     renderStudyStage();
   });
 
+  const handleStep5WordSelection = (wordId) => {
+    state.selectedReadingWordId = wordId;
+    renderStudyStage();
+    const target = findStep5LookupWord(wordId, words);
+    const activeTargetLang = state.settings.targetLang || "tr";
+    const needsTrans =
+      target &&
+      (!target.turkish || (target.turkishLang && target.turkishLang !== activeTargetLang));
+    if (needsTrans && state.lookupTranslatingId !== target.id) {
+      fetchLookupWordTranslation(target);
+    }
+  };
+
   studyStageEl.querySelectorAll(".reading-highlight").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.selectedReadingWordId = btn.dataset.readingWordId;
-      renderStudyStage();
+      handleStep5WordSelection(btn.dataset.readingWordId);
     });
   });
 
   studyStageEl.querySelectorAll(".usage-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
       const targetId = chip.dataset.chipWordId;
-      state.selectedReadingWordId = targetId;
-      renderStudyStage();
+      handleStep5WordSelection(targetId);
       const firstHit = studyStageEl.querySelector(
         `.reading-highlight[data-reading-word-id="${CSS.escape(targetId)}"]`
       );
       if (firstHit) {
         firstHit.scrollIntoView({ behavior: "smooth", block: "center" });
       }
+    });
+  });
+
+  document.getElementById("generateQuizBtn")?.addEventListener("click", generatePassageComprehensionQuiz);
+
+  studyStageEl.querySelectorAll("[data-quiz-q]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!passage) return;
+      const qIdx = Number(btn.dataset.quizQ);
+      const optIdx = Number(btn.dataset.quizOpt);
+      if (!Number.isInteger(qIdx) || !Number.isInteger(optIdx)) return;
+
+      if (!passage.quizAnswers || typeof passage.quizAnswers !== "object") {
+        passage.quizAnswers = {};
+      }
+      if (Number.isInteger(passage.quizAnswers[qIdx])) return;
+
+      passage.quizAnswers[qIdx] = optIdx;
+      saveState();
+      renderStudyStage();
     });
   });
 
