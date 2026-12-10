@@ -196,6 +196,7 @@ function createEmptyDailySession(dateStr = getLocalDateStr(0)) {
     checkedSignature: "",
     randomPicked: true,
     items: [], // [{ fileId, wordId, source: "mistake" | "due" | "new" }]
+    perFileItems: {}, // { [fileId]: [{ fileId, wordId, source: "mistake" | "due" | "new" }] }
     stepOrders: { 2: [], 3: [], 4: [] },
     readingPassage: null
   };
@@ -1082,6 +1083,7 @@ onAuthStateChanged(auth, async (user) => {
         ...createEmptyDailySession(getLocalDateStr(0)),
         ...cloudData.dailySession,
         randomPicked: true,
+        perFileItems: cloudData.dailySession.perFileItems || {},
         stepOrders: cloudData.dailySession.stepOrders || { 2: [], 3: [], 4: [] },
         readingPassage: cloudData.dailySession.readingPassage || null
       };
@@ -1519,6 +1521,7 @@ function init() {
         ...createEmptyDailySession(getLocalDateStr(0)),
         ...savedSession,
         randomPicked: Boolean(savedSession.randomPicked),
+        perFileItems: savedSession.perFileItems || {},
         stepOrders: savedSession.stepOrders || { 2: [], 3: [], 4: [] },
         readingPassage: savedSession.readingPassage || null
       };
@@ -1566,7 +1569,7 @@ function getAllCheckedFileWords() {
     );
 }
 
-// ---------- Daily Queue Builder (Additions-Only) ----------
+// ---------- Daily Queue Builder (Per-PDF Locked-In + Additions-Only) ----------
 function getCheckedSignature() {
   return state.files
     .filter((f) => f && f.checked)
@@ -1590,11 +1593,58 @@ function buildIndependentStepOrders(items) {
   };
 }
 
+function buildPerFileDailySet(file, existingFileItems = [], limit = MIN_DAILY_WORDS, today = getLocalDateStr(0)) {
+  if (!file || !Array.isArray(file.words)) return [];
+
+  const validWordIds = new Set(file.words.map((w) => w.id));
+  const kept = (Array.isArray(existingFileItems) ? existingFileItems : []).filter((it) =>
+    validWordIds.has(it.wordId)
+  );
+
+  const inFileSession = new Set(kept.map((it) => it.wordId));
+  const dueToAdd = [];
+  const newCandidates = [];
+
+  for (const w of file.words) {
+    if (inFileSession.has(w.id)) continue;
+    const srs = ensureSrs(w);
+
+    if (srs.dueDate && srs.dueDate <= today) {
+      dueToAdd.push({
+        fileId: file.id,
+        wordId: w.id,
+        source: srs.isMistakeReview ? "mistake" : "due"
+      });
+    } else if (!srs.dueDate && !srs.lastStudiedDate) {
+      newCandidates.push({
+        fileId: file.id,
+        wordId: w.id,
+        source: "new"
+      });
+    }
+  }
+
+  const existingNewCount = kept.filter((it) => it.source === "new").length;
+  const remainingNewSlots = Math.max(0, limit - existingNewCount);
+  const pickedNew = smartShuffleItems(newCandidates).slice(0, remainingNewSlots);
+  const newlyAdded = smartShuffleItems([...dueToAdd, ...pickedNew]);
+
+  return [...kept, ...newlyAdded];
+}
+
+function rebuildCombinedItemsFromPerFile(perFileItems) {
+  const combined = [];
+  for (const file of state.files) {
+    if (!file || !file.checked) continue;
+    const fileItems = Array.isArray(perFileItems?.[file.id]) ? perFileItems[file.id] : [];
+    combined.push(...fileItems);
+  }
+  return combined;
+}
+
 function syncDailySession({ forceReshuffle = false } = {}) {
   const today = getLocalDateStr(0);
   const checkedSig = getCheckedSignature();
-  const checkedFileIds = new Set(state.files.filter((f) => f.checked).map((f) => f.id));
-
   const isNewDay = state.dailySession.date !== today;
 
   if (isNewDay) {
@@ -1607,48 +1657,25 @@ function syncDailySession({ forceReshuffle = false } = {}) {
     sentNudgesToday.clear();
   }
 
-  const existingItems = (state.dailySession.items || []).filter((item) => {
-    if (!checkedFileIds.has(item.fileId)) return false;
-    return Boolean(findWordRef(item.fileId, item.wordId));
-  });
+  const limit = Math.max(MIN_DAILY_WORDS, Number(state.settings.dailyLimit) || 15);
+  const nextPerFileItems = {};
 
-  const inSessionKeys = new Set(existingItems.map((it) => `${it.fileId}::${it.wordId}`));
-
-  const dueToAdd = [];
-  const newCandidates = [];
-
-  for (const file of state.files) {
-    if (!file.checked || !Array.isArray(file.words)) continue;
-    for (const w of file.words) {
-      const srs = ensureSrs(w);
-      const key = `${file.id}::${w.id}`;
-      if (inSessionKeys.has(key)) continue;
-
-      if (srs.dueDate && srs.dueDate <= today) {
-        dueToAdd.push({
-          fileId: file.id,
-          wordId: w.id,
-          source: srs.isMistakeReview ? "mistake" : "due"
-        });
-      } else if (!srs.dueDate && !srs.lastStudiedDate) {
-        newCandidates.push({
-          fileId: file.id,
-          wordId: w.id,
-          source: "new"
-        });
-      }
+  const legacyByFile = new Map();
+  if (!state.dailySession.perFileItems && Array.isArray(state.dailySession.items)) {
+    for (const it of state.dailySession.items) {
+      if (!legacyByFile.has(it.fileId)) legacyByFile.set(it.fileId, []);
+      legacyByFile.get(it.fileId).push(it);
     }
   }
 
-  const limit = Math.max(MIN_DAILY_WORDS, Number(state.settings.dailyLimit) || 15);
-  const remainingNewSlots = Math.max(
-    0,
-    limit - existingItems.filter((it) => it.source === "new").length
-  );
-  const pickedNew = smartShuffleItems(newCandidates).slice(0, remainingNewSlots);
+  for (const file of state.files) {
+    if (!file || !Array.isArray(file.words)) continue;
+    const priorForFile =
+      state.dailySession.perFileItems?.[file.id] ?? legacyByFile.get(file.id) ?? [];
+    nextPerFileItems[file.id] = buildPerFileDailySet(file, priorForFile, limit, today);
+  }
 
-  const newlyAdded = smartShuffleItems([...dueToAdd, ...pickedNew]);
-  const combined = [...existingItems, ...newlyAdded];
+  const combined = rebuildCombinedItemsFromPerFile(nextPerFileItems);
 
   let stepOrders;
   if (forceReshuffle || isNewDay || !state.dailySession.stepOrders) {
@@ -1676,6 +1703,7 @@ function syncDailySession({ forceReshuffle = false } = {}) {
     checkedSignature: checkedSig,
     randomPicked: true,
     items: combined,
+    perFileItems: nextPerFileItems,
     stepOrders,
     readingPassage: isNewDay ? null : state.dailySession.readingPassage || null
   };
@@ -1709,6 +1737,7 @@ function smartShuffleItems(items) {
 }
 
 function getActiveWords(step = state.currentStep) {
+  const checkedFileIds = new Set(state.files.filter((f) => f && f.checked).map((f) => f.id));
   const sourceList =
     step === 1 || step === 5
       ? state.dailySession.items || []
@@ -1716,6 +1745,7 @@ function getActiveWords(step = state.currentStep) {
 
   const result = [];
   for (const item of sourceList) {
+    if (!checkedFileIds.has(item.fileId)) continue;
     const file = state.files.find((f) => f.id === item.fileId && f.checked);
     const word = file?.words.find((w) => w.id === item.wordId);
     if (word) {
@@ -1733,14 +1763,15 @@ function getActiveWords(step = state.currentStep) {
 }
 
 function addExtraPracticeWords(count = 10) {
-  const inSession = new Set(state.dailySession.items.map((it) => `${it.fileId}::${it.wordId}`));
+  const perFile = state.dailySession.perFileItems || {};
   const candidates = [];
 
   for (const file of state.files) {
     if (!file.checked) continue;
+    const existingForFile = Array.isArray(perFile[file.id]) ? perFile[file.id] : [];
+    const inFileSession = new Set(existingForFile.map((it) => it.wordId));
     for (const w of file.words) {
-      const key = `${file.id}::${w.id}`;
-      if (!inSession.has(key)) {
+      if (!inFileSession.has(w.id)) {
         candidates.push({ fileId: file.id, wordId: w.id, source: "due" });
       }
     }
@@ -1748,7 +1779,14 @@ function addExtraPracticeWords(count = 10) {
 
   if (!candidates.length) return;
   const picked = smartShuffleItems(candidates).slice(0, count);
-  state.dailySession.items = [...state.dailySession.items, ...picked];
+
+  for (const item of picked) {
+    if (!perFile[item.fileId]) perFile[item.fileId] = [];
+    perFile[item.fileId].push(item);
+  }
+
+  state.dailySession.perFileItems = perFile;
+  state.dailySession.items = rebuildCombinedItemsFromPerFile(perFile);
   state.dailySession.stepOrders = buildIndependentStepOrders(state.dailySession.items);
   state.currentIndex = 0;
   saveState();
