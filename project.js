@@ -69,6 +69,7 @@ const SESSION_KEY = "vocablab_daily_session_v3";
 const STREAK_KEY = "vocablab_streak_v1";
 
 const MIN_DAILY_WORDS = 10;
+const MAX_DAILY_REVIEWS = 25;
 
 const GEMINI_FREE_MODELS = [
   "gemini-3.5-flash-lite",
@@ -1631,13 +1632,14 @@ async function speakSentence(sentenceText, fileLang = "en", buttonEl = null) {
   }
 }
 
-// ---------- SRS Data Model & Scheduling ----------
+// ---------- SRS Data Model & Anti-Yığılma Scheduling ----------
 function ensureSrs(word) {
   if (!word.srs || typeof word.srs !== "object") {
     word.srs = {
       dueDate: null,
       lastStudiedDate: null,
       difficulty: null, // "easy" | "medium" | "hard" | null
+      reviewCount: 0,
       mistakeOnDate: null,
       isMistakeReview: false,
       writeAttempts: 0,
@@ -1646,10 +1648,36 @@ function ensureSrs(word) {
       satCorrect: 0
     };
   }
+  if (!Number.isInteger(word.srs.reviewCount)) {
+    word.srs.reviewCount = word.srs.lastStudiedDate ? 1 : 0;
+  }
   if (!word.defaultQuestions || typeof word.defaultQuestions !== "object") {
     word.defaultQuestions = {};
   }
   return word.srs;
+}
+
+function computeSpacedDays(difficulty, reviewCount = 0) {
+  const safeReviews = Math.max(0, Number(reviewCount) || 0);
+
+  if (difficulty === "hard") {
+    return 1;
+  }
+
+  if (difficulty === "medium") {
+    const base = safeReviews >= 2 ? 4 : DIFFICULTY_DAYS.medium;
+    const jitter = Math.floor(Math.random() * 3) - 1; // -1, 0, +1
+    return Math.max(2, base + jitter);
+  }
+
+  // "easy" (or default when unrated)
+  let base = DIFFICULTY_DAYS.easy;
+  if (safeReviews >= 3) base = 18;
+  else if (safeReviews === 2) base = 10;
+  else if (safeReviews === 1) base = 7;
+
+  const jitter = Math.floor(Math.random() * 3) - 1; // -1, 0, +1 spreads pile-ups
+  return Math.max(4, base + jitter);
 }
 
 function updateWordSchedule(word, { forceMistakeToday = false } = {}) {
@@ -1662,6 +1690,7 @@ function updateWordSchedule(word, { forceMistakeToday = false } = {}) {
   if (forceMistakeToday) {
     srs.mistakeOnDate = today;
     srs.isMistakeReview = true;
+    srs.reviewCount = 0;
     srs.dueDate = tomorrow;
     return;
   }
@@ -1673,7 +1702,8 @@ function updateWordSchedule(word, { forceMistakeToday = false } = {}) {
   }
 
   srs.isMistakeReview = false;
-  const days = DIFFICULTY_DAYS[srs.difficulty] || 3;
+  srs.reviewCount = (srs.reviewCount || 0) + 1;
+  const days = computeSpacedDays(srs.difficulty, srs.reviewCount);
   srs.dueDate = getLocalDateStr(days);
 }
 
@@ -1773,7 +1803,7 @@ function getAllCheckedFileWords() {
     );
 }
 
-// ---------- Daily Queue Builder (Per-PDF Locked-In Exact Order + Additions-Only) ----------
+// ---------- Daily Queue Builder (Per-PDF Locked-In Exact Order + Anti-Yığılma Additions) ----------
 function getCheckedSignature() {
   return state.files
     .filter((f) => f && f.checked)
@@ -1806,7 +1836,8 @@ function buildPerFileDailySet(file, existingFileItems = [], limit = MIN_DAILY_WO
   );
 
   const inFileSession = new Set(kept.map((it) => it.wordId));
-  const dueToAdd = [];
+  const mistakeDue = [];
+  const normalDue = [];
   const newCandidates = [];
 
   for (const w of file.words) {
@@ -1814,11 +1845,19 @@ function buildPerFileDailySet(file, existingFileItems = [], limit = MIN_DAILY_WO
     const srs = ensureSrs(w);
 
     if (srs.dueDate && srs.dueDate <= today) {
-      dueToAdd.push({
-        fileId: file.id,
-        wordId: w.id,
-        source: srs.isMistakeReview ? "mistake" : "due"
-      });
+      if (srs.isMistakeReview || srs.mistakeOnDate === today) {
+        mistakeDue.push({
+          fileId: file.id,
+          wordId: w.id,
+          source: "mistake"
+        });
+      } else {
+        normalDue.push({
+          fileId: file.id,
+          wordId: w.id,
+          source: "due"
+        });
+      }
     } else if (!srs.dueDate && !srs.lastStudiedDate) {
       newCandidates.push({
         fileId: file.id,
@@ -1827,6 +1866,23 @@ function buildPerFileDailySet(file, existingFileItems = [], limit = MIN_DAILY_WO
       });
     }
   }
+
+  const existingReviewCount = kept.filter(
+    (it) => it.source === "due" || it.source === "mistake"
+  ).length;
+  const remainingReviewCap = Math.max(0, MAX_DAILY_REVIEWS - existingReviewCount);
+
+  // Older overdue words go first so overdue backlogs clear smoothly
+  normalDue.sort((a, b) => {
+    const wa = file.words.find((x) => x.id === a.wordId);
+    const wb = file.words.find((x) => x.id === b.wordId);
+    return String(wa?.srs?.dueDate || "").localeCompare(String(wb?.srs?.dueDate || ""));
+  });
+
+  const dueToAdd = [
+    ...mistakeDue,
+    ...normalDue.slice(0, Math.max(0, remainingReviewCap - mistakeDue.length))
+  ];
 
   const existingNewCount = kept.filter((it) => it.source === "new").length;
   const remainingNewSlots = Math.max(0, limit - existingNewCount);
@@ -2276,7 +2332,6 @@ function loadSampleDeck() {
         ipa: "/ɪˈfem.ər.əl/",
         definition: "Lasting for a very short time; transitory.",
         turkish: "kısa ömürlü, geçici",
-        turkishLang: "tr",
         example: "Desert wildflowers are ephemeral, blooming brilliantly after rare rainfall before withering away within a few days.",
         exampleAiGenerated: true,
         satPassage:
@@ -2292,7 +2347,6 @@ function loadSampleDeck() {
         ipa: "/præɡˈmæt.ɪk/",
         definition: "Dealing with things sensibly and realistically based on practical rather than theoretical considerations.",
         turkish: "pragmatik, gerçekçi, faydacı",
-        turkishLang: "tr",
         example: "Facing a tight budget, the city council chose a pragmatic transit upgrade—adding express bus lanes—instead of an experimental monorail.",
         exampleAiGenerated: true,
         satPassage:
@@ -2308,7 +2362,6 @@ function loadSampleDeck() {
         ipa: "/əˈbeɪt/",
         definition: "to decrease in strength or intensity",
         turkish: "azalmak, dinmek, hafiflemek",
-        turkishLang: "tr",
         example: "The rescue team waited at the harbor for the gale-force winds to abate before launching the lifeboats into open water.",
         exampleAiGenerated: true,
         satPassage:
@@ -2324,7 +2377,6 @@ function loadSampleDeck() {
         ipa: "/juːˈbɪk.wɪ.təs/",
         definition: "Present, appearing, or found everywhere.",
         turkish: "her yerde bulunan, yaygın",
-        turkishLang: "tr",
         example: "Once a luxury reserved for corporate executives, smartphones have become ubiquitous across almost every age group and profession.",
         exampleAiGenerated: true,
         satPassage:
@@ -4129,11 +4181,11 @@ function renderStep2(w, total) {
       <div class="difficulty-buttons">
         <button class="diff-btn easy ${currentDiff === "easy" ? "selected" : ""}" data-diff="easy" type="button">
           <span>Easy</span>
-          <small>Show every 5 days</small>
+          <small>Spaced ~5–7+ days</small>
         </button>
         <button class="diff-btn medium ${currentDiff === "medium" ? "selected" : ""}" data-diff="medium" type="button">
           <span>Medium</span>
-          <small>Show every 3 days</small>
+          <small>Spaced ~2–4 days</small>
         </button>
         <button class="diff-btn hard ${currentDiff === "hard" ? "selected" : ""}" data-diff="hard" type="button">
           <span>Hard</span>
