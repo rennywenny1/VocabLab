@@ -1569,7 +1569,7 @@ function getAllCheckedFileWords() {
     );
 }
 
-// ---------- Daily Queue Builder (Per-PDF Locked-In + Additions-Only) ----------
+// ---------- Daily Queue Builder (Per-PDF Locked-In Exact Order + Additions-Only) ----------
 function getCheckedSignature() {
   return state.files
     .filter((f) => f && f.checked)
@@ -1626,9 +1626,10 @@ function buildPerFileDailySet(file, existingFileItems = [], limit = MIN_DAILY_WO
 
   const existingNewCount = kept.filter((it) => it.source === "new").length;
   const remainingNewSlots = Math.max(0, limit - existingNewCount);
-  const pickedNew = smartShuffleItems(newCandidates).slice(0, remainingNewSlots);
-  const newlyAdded = smartShuffleItems([...dueToAdd, ...pickedNew]);
+  const pickedNew = shuffleArray(newCandidates).slice(0, remainingNewSlots);
+  const newlyAdded = [...dueToAdd, ...pickedNew];
 
+  // Keep existing words in their exact order and append any new additions at the end
   return [...kept, ...newlyAdded];
 }
 
@@ -1691,8 +1692,8 @@ function syncDailySession({ forceReshuffle = false } = {}) {
           )
         : [];
       const prevKeys = new Set(prevOrder.map((it) => `${it.fileId}::${it.wordId}`));
-      const additionsForStep = smartShuffleItems(
-        combined.filter((it) => !prevKeys.has(`${it.fileId}::${it.wordId}`))
+      const additionsForStep = combined.filter(
+        (it) => !prevKeys.has(`${it.fileId}::${it.wordId}`)
       );
       stepOrders[step] = [...prevOrder, ...additionsForStep];
     }
@@ -1778,7 +1779,7 @@ function addExtraPracticeWords(count = 10) {
   }
 
   if (!candidates.length) return;
-  const picked = smartShuffleItems(candidates).slice(0, count);
+  const picked = shuffleArray(candidates).slice(0, count);
 
   for (const item of picked) {
     if (!perFile[item.fileId]) perFile[item.fileId] = [];
