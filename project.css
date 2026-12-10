@@ -1831,7 +1831,33 @@ select {
 @media (max-width: 640px) {
   .stepper {
     grid-template-columns: repeat(5, minmax(96px, 1fr));
-    /* ---------- Double-Click Word Highlight Popover ---------- */
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .study-card,
+  .reading-article-card {
+    padding: 20px 18px;
+  }
+
+  .word-title {
+    font-size: 1.6rem;
+  }
+
+  .sat-options {
+    grid-template-columns: 1fr;
+  }
+
+  .write-form {
+    flex-direction: column;
+  }
+
+  .difficulty-buttons {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ---------- Double-Click Word Highlight Popover ---------- */
 .dblclick-highlight-popover {
   position: fixed;
   z-index: 1100;
@@ -1867,29 +1893,4 @@ select {
   border-radius: 4px;
   padding: 1px 4px;
   font-weight: 600;
-}
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-  }
-
-  .study-card,
-  .reading-article-card {
-    padding: 20px 18px;
-  }
-
-  .word-title {
-    font-size: 1.6rem;
-  }
-
-  .sat-options {
-    grid-template-columns: 1fr;
-  }
-
-  .write-form {
-    flex-direction: column;
-  }
-
-  .difficulty-buttons {
-    grid-template-columns: 1fr;
-  }
 }
