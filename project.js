@@ -104,6 +104,66 @@ const LANGUAGES = {
   hi: { name: "Hindi", bcp47: "hi-IN", tts: "hi" }
 };
 
+const READING_PRESETS = {
+  beginner: {
+    id: "beginner",
+    label: "Beginner Story / Article (A1–A2)",
+    badge: "Beginner (A1–A2)",
+    fallbackTitle: "Beginner Reading Passage",
+    minWords: 220,
+    targetRange: "250 to 350 words",
+    styleInstruction:
+      "Write a clear, engaging story or everyday article using simple sentences, basic everyday grammar, and clear context clues around each vocabulary word."
+  },
+  intermediate: {
+    id: "intermediate",
+    label: "Intermediate Article (B1–B2)",
+    badge: "Intermediate (B1–B2)",
+    fallbackTitle: "Intermediate Reading Passage",
+    minWords: 420,
+    targetRange: "450 to 600 words",
+    styleInstruction:
+      "Write a natural, well-paced article with moderate sentence variety, practical examples, and clear context clues around every vocabulary word."
+  },
+  advanced: {
+    id: "advanced",
+    label: "Advanced Essay / Article (C1–C2)",
+    badge: "Advanced (C1–C2)",
+    fallbackTitle: "Advanced Reading Passage",
+    minWords: 600,
+    targetRange: "650 to 800 words",
+    styleInstruction:
+      "Write a rich, nuanced essay or analytical article with varied syntax, sophisticated vocabulary, and clear contextual clues for every target word."
+  },
+  scientific: {
+    id: "scientific",
+    label: "Scientific Article (Academic)",
+    badge: "Scientific Article",
+    fallbackTitle: "Scientific Reading Passage",
+    minWords: 650,
+    targetRange: "700 to 850 words",
+    styleInstruction:
+      "Write a formal, publication-quality scientific article using academic language, structured reasoning, and concrete empirical examples that weave in every target word naturally."
+  },
+  sat: {
+    id: "sat",
+    label: "SAT-Style Passage (English)",
+    badge: "SAT-Style Passage",
+    fallbackTitle: "SAT-Style Reading Passage",
+    minWords: 600,
+    targetRange: "750 to 900 words",
+    styleInstruction:
+      "Write an authoritative, cohesive SAT-style academic reading passage blending scientific inquiry, historical context, or analytical argument with strong context clues around every vocabulary word."
+  }
+};
+
+function getReadingPreset(presetKey, langCode = "en") {
+  if (presetKey === "sat" && langCode !== "en") {
+    return READING_PRESETS.scientific;
+  }
+  return READING_PRESETS[presetKey] || READING_PRESETS.scientific;
+}
+
 const DIFFICULTY_DAYS = {
   easy: 5,
   medium: 3,
@@ -169,7 +229,7 @@ let state = {
   satError: "",
   isGeneratingReading: false,
   readingStatusMsg: "",
-  readingStyle: "scientific", // "scientific" | "sat"
+  readingStyle: "scientific", // "beginner" | "intermediate" | "advanced" | "scientific" | "sat"
   readingTopic: "",
   readingLangOverride: "auto",
   hideReadingHighlights: false,
@@ -418,6 +478,7 @@ function startSocialLoops() {
   friendsRefreshTimerId = setInterval(() => {
     if (currentUser && document.visibilityState !== "hidden") {
       loadFriendsAndStreaks();
+      loadLoginNudgesForToday();
     }
   }, 45000);
 }
@@ -712,7 +773,7 @@ function renderFriendsUI() {
                   type="button"
                   ${alreadyNudged ? "disabled" : ""}
                 >
-                  ${alreadyNudged ? "Nudged" : "Nudge"}
+                  ${alreadyNudged ? "🫰 Nudged" : "🫰 Nudge"}
                 </button>`
           }
         </div>
@@ -1736,6 +1797,7 @@ function bindEvents() {
     if (currentUser && document.visibilityState === "visible") {
       updatePresenceHeartbeat(true);
       loadFriendsAndStreaks();
+      loadLoginNudgesForToday();
     }
   });
 
@@ -2849,8 +2911,8 @@ async function generateSingleStep4Question(wordObj, mode, level = "easy") {
   }
 }
 
-// ---------- Step 5: Fast 600+ Word Reading Passage Generator (Append-Only Expansion) ----------
-function buildReadingPrompt(words, style, topic, langCode) {
+// ---------- Step 5: Level-Scaled Reading Passage Generator (Append-Only Expansion) ----------
+function buildReadingPrompt(words, preset, topic, langCode) {
   const langName = getLangName(langCode);
   const wordLines = words
     .map(
@@ -2859,26 +2921,28 @@ function buildReadingPrompt(words, style, topic, langCode) {
     )
     .join("\n");
 
-  const styleInstruction =
-    style === "sat"
-      ? "Write an authoritative, cohesive SAT-style academic reading passage (blending scientific inquiry, historical context, or analytical argument) with crisp reasoning and strong context clues around every vocabulary word."
-      : "Write an engaging, publication-quality scientific article (such as an article from Nature, Scientific American, or an academic journal on astrophysics, neuroscience, ecology, genetics, geology, or materials science) with rich explanations and natural context clues.";
-
   const topicInstruction = topic
     ? `Focus the passage specifically on this topic: ${topic}.`
-    : "Choose a compelling scientific or analytical subject that allows all of the target words to fit smoothly and logically.";
+    : "Choose a compelling subject that allows all of the target words to fit smoothly and logically.";
 
-  return `You are an expert academic writer and vocabulary educator.
+  const paragraphCountHint =
+    preset.id === "beginner"
+      ? "4 to 5 short, easy-to-follow paragraphs"
+      : preset.id === "intermediate"
+      ? "5 to 6 clear paragraphs"
+      : "6 to 8 well-developed paragraphs";
+
+  return `You are an expert language teacher and writer.
 Write a single cohesive reading passage in ${langName}.
 
 REQUIREMENTS:
-1. LENGTH: The passage MUST be 750 to 900 words long (strictly NEVER under 600 words). Develop every paragraph fully with concrete examples and analysis.
-2. STYLE: ${styleInstruction}
+1. LENGTH: Aim for ${preset.targetRange} (at least ${preset.minWords} words).
+2. LEVEL & STYLE (${preset.label}): ${preset.styleInstruction}
 3. TOPIC: ${topicInstruction}
 4. VOCABULARY INTEGRATION: Naturally incorporate EVERY SINGLE word from the list below at least 1–2 times across different paragraphs. Use the exact word (or natural grammatical inflections) in contexts that match its meaning. Do NOT skip any word.
 5. FORMATTING:
    - First line MUST be: TITLE: <Your Compelling Title>
-   - Follow with a blank line and 6 to 8 well-developed paragraphs of pure prose.
+   - Follow with a blank line and ${paragraphCountHint} of pure prose.
    - Do NOT bold, italicize, underline, quote, or add asterisks around the vocabulary words.
    - Do NOT include bullet points, vocabulary lists, word counts, or any intro/outro notes.
 
@@ -2886,19 +2950,20 @@ TARGET VOCABULARY LIST (${words.length} words — ALL MUST APPEAR):
 ${wordLines}`;
 }
 
-function buildReadingContinuationPrompt(lastParagraph, missingWords, wordsNeeded, langCode) {
+function buildReadingContinuationPrompt(lastParagraph, missingWords, wordsNeeded, langCode, preset) {
   const langName = getLangName(langCode);
-  const targetAdd = Math.max(180, wordsNeeded + 80);
+  const minChunk = preset.id === "beginner" ? 90 : 180;
+  const targetAdd = Math.max(minChunk, wordsNeeded + 50);
   const missingBlock = missingWords.length
     ? `REQUIRED WORDS TO WEAVE IN NATURALLY:\n${missingWords
         .map((w, i) => `${i + 1}. "${w.word}"${w.pos ? ` (${w.pos})` : ""} — meaning: ${w.definition}`)
         .join("\n")}`
-    : "Deepen the discussion and conclude the article smoothly.";
+    : "Deepen the discussion and conclude the passage smoothly.";
 
-  return `Continue the academic reading passage in ${langName} seamlessly from the paragraph below.
+  return `Continue the reading passage in ${langName} seamlessly from the paragraph below while matching "${preset.label}".
 
 RULES:
-1. Write 2–3 new continuation paragraphs totaling about ${targetAdd} words.
+1. Write 1–2 new continuation paragraphs totaling about ${targetAdd} words.
 2. Do NOT repeat the title or rewrite earlier paragraphs—output ONLY the new continuation paragraphs.
 3. Naturally incorporate every required word listed below in clear context.
 4. No bolding, no asterisks, no bullet points, no meta-commentary.
@@ -3029,19 +3094,20 @@ async function generateReadingPassage() {
       ? state.readingLangOverride
       : getDominantActiveLanguage(words);
 
+  const preset = getReadingPreset(state.readingStyle, langCode);
+  state.readingStyle = preset.id;
+
   state.isGeneratingReading = true;
-  state.readingStatusMsg = "Generating 600+ word passage...";
+  state.readingStatusMsg = `Generating ${preset.badge} passage...`;
   state.readingError = "";
   state.selectedReadingWordId = null;
   renderStudyStage();
 
   try {
-    const fallbackTitle =
-      state.readingStyle === "sat" ? "Academic Reading Passage" : "Scientific Reading Passage";
-
-    const prompt = buildReadingPrompt(words, state.readingStyle, state.readingTopic.trim(), langCode);
-    let { text, model } = await callGeminiApi(prompt, apiKey, { maxOutputTokens: 2500 });
-    let { title, paragraphs } = parseGeneratedReading(text, fallbackTitle);
+    const prompt = buildReadingPrompt(words, preset, state.readingTopic.trim(), langCode);
+    const initialTokens = preset.id === "beginner" ? 1100 : preset.id === "intermediate" ? 1800 : 2500;
+    let { text, model } = await callGeminiApi(prompt, apiKey, { maxOutputTokens: initialTokens });
+    let { title, paragraphs } = parseGeneratedReading(text, preset.fallbackTitle);
 
     if (!paragraphs.length) {
       throw new Error("The AI returned an empty passage. Please try generating again.");
@@ -3051,20 +3117,22 @@ async function generateReadingPassage() {
     const { counts } = analyzeAndHighlightPassage(paragraphs, words);
     const missingWords = words.filter((w) => (counts[w.id] || 0) === 0);
 
-    if (currentCount < 600 || missingWords.length > 0) {
+    if (currentCount < preset.minWords || missingWords.length > 0) {
       state.readingStatusMsg =
-        currentCount < 600
-          ? `Adding continuation paragraphs (${currentCount} words so far)...`
+        currentCount < preset.minWords
+          ? `Adding continuation paragraphs (${currentCount}/${preset.minWords} words)...`
           : `Adding ${missingWords.length} remaining word(s)...`;
       renderStudyStage();
 
       const contPrompt = buildReadingContinuationPrompt(
         paragraphs[paragraphs.length - 1],
         missingWords,
-        Math.max(0, 620 - currentCount),
-        langCode
+        Math.max(0, preset.minWords + 20 - currentCount),
+        langCode,
+        preset
       );
-      const cont = await callGeminiApi(contPrompt, apiKey, { maxOutputTokens: 900 });
+      const contTokens = preset.id === "beginner" ? 500 : 900;
+      const cont = await callGeminiApi(contPrompt, apiKey, { maxOutputTokens: contTokens });
       const parsedCont = parseGeneratedReading(cont.text, "");
       if (parsedCont.paragraphs.length) {
         paragraphs = [...paragraphs, ...parsedCont.paragraphs];
@@ -3074,7 +3142,8 @@ async function generateReadingPassage() {
 
     state.dailySession.readingPassage = {
       title,
-      style: state.readingStyle,
+      style: preset.id,
+      styleLabel: preset.badge,
       topic: state.readingTopic.trim(),
       language: langCode,
       languageName: getLangName(langCode),
@@ -4050,13 +4119,33 @@ function renderStep4(w, todayWords, allCheckedWords) {
   bindNavButtons();
 }
 
-// STEP 5: AI-Generated 600+ Word Contextual Reading Passage
+// STEP 5: Level-Scaled AI Reading Passage
 function renderStep5(words) {
   const passage = state.dailySession.readingPassage;
   const hasKey = Boolean((state.settings.geminiApiKey || "").trim());
   const currentSig = getDailyWordIdsSignature();
   const isStale = Boolean(passage && passage.wordIdsSignature && passage.wordIdsSignature !== currentSig);
   const dominantLang = getDominantActiveLanguage(words);
+  const effectiveLang =
+    state.readingLangOverride && state.readingLangOverride !== "auto"
+      ? state.readingLangOverride
+      : dominantLang;
+  const isEnglishPassage = effectiveLang === "en";
+
+  const activePreset = getReadingPreset(state.readingStyle, effectiveLang);
+  if (state.readingStyle !== activePreset.id) {
+    state.readingStyle = activePreset.id;
+  }
+
+  const presetOptionsHtml = ["beginner", "intermediate", "advanced", "scientific"]
+    .concat(isEnglishPassage ? ["sat"] : [])
+    .map((key) => {
+      const p = READING_PRESETS[key];
+      return `<option value="${escapeHtml(p.id)}" ${
+        activePreset.id === p.id ? "selected" : ""
+      }>${escapeHtml(p.label)}</option>`;
+    })
+    .join("");
 
   let analysis = null;
   let coveredCount = 0;
@@ -4099,14 +4188,16 @@ function renderStep5(words) {
     `
     : "";
 
+  const passageBadgeText =
+    passage?.styleLabel || getReadingPreset(passage?.style || "scientific", passage?.language || "en").badge;
+
   studyStageEl.innerHTML = `
     <div class="reading-controls-card">
       <div class="reading-controls-grid">
         <div class="control-group">
-          <label for="readingStyleSelect">Passage Style</label>
+          <label for="readingStyleSelect">Level &amp; Style</label>
           <select id="readingStyleSelect" class="select-input">
-            <option value="scientific" ${state.readingStyle === "scientific" ? "selected" : ""}>Scientific Article (600+ words)</option>
-            <option value="sat" ${state.readingStyle === "sat" ? "selected" : ""}>SAT-Style Passage (600+ words)</option>
+            ${presetOptionsHtml}
           </select>
         </div>
 
@@ -4116,7 +4207,7 @@ function renderStep5(words) {
             type="text"
             id="readingTopicInput"
             class="text-input"
-            placeholder="e.g. astrophysics, ecology, neuroscience..."
+            placeholder="e.g. daily routines, travel, science..."
             value="${escapeHtml(state.readingTopic)}"
           />
         </div>
@@ -4140,7 +4231,8 @@ function renderStep5(words) {
 
       <div class="reading-actions-row">
         <span class="small-note muted-text" style="margin:0;">
-          Minimum <strong>600 words</strong> weaving in all <strong>${words.length}</strong> of today's words in context.
+          Target: <strong>${escapeHtml(activePreset.targetRange)}</strong> weaving in all <strong>${words.length}</strong> of today's words in context.
+          ${!isEnglishPassage ? " (SAT passage is English-only)" : ""}
         </span>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           ${
@@ -4155,7 +4247,7 @@ function renderStep5(words) {
           }>
             ${
               state.isGeneratingReading
-                ? escapeHtml(state.readingStatusMsg || "Generating 600+ Word Passage...")
+                ? escapeHtml(state.readingStatusMsg || "Generating Passage...")
                 : passage
                 ? "Regenerate Passage"
                 : "Generate Passage with AI"
@@ -4197,9 +4289,7 @@ function renderStep5(words) {
           <article class="reading-article-card">
             <div class="reading-article-header">
               <div class="reading-badges">
-                <span class="queue-pill new">${
-                  passage.style === "sat" ? "SAT-Style Passage" : "Scientific Article"
-                }</span>
+                <span class="queue-pill new">${escapeHtml(passageBadgeText)}</span>
                 <span class="lang-pill">${escapeHtml(passage.languageName || "English")}</span>
                 <span class="schedule-pill">${passage.wordCount} words</span>
                 ${
@@ -4241,7 +4331,7 @@ function renderStep5(words) {
           <div class="study-card empty-state">
             <h3>Contextual Reading Practice</h3>
             <p class="muted-text">
-              Generate a 600+ word scientific or SAT-style passage weaving all <strong>${words.length}</strong> of today's daily words into natural context. Click any highlighted word while reading to see its meaning, translation, and pronunciation.
+              Generate a level-matched passage (${escapeHtml(activePreset.targetRange)}) weaving all <strong>${words.length}</strong> of today's daily words into natural context. Click any highlighted word while reading to see its meaning, translation, and pronunciation.
             </p>
           </div>
         `
@@ -4257,6 +4347,7 @@ function renderStep5(words) {
 
   document.getElementById("readingStyleSelect")?.addEventListener("change", (e) => {
     state.readingStyle = e.target.value;
+    renderStudyStage();
   });
 
   document.getElementById("readingTopicInput")?.addEventListener("input", (e) => {
@@ -4265,6 +4356,14 @@ function renderStep5(words) {
 
   document.getElementById("readingLangSelect")?.addEventListener("change", (e) => {
     state.readingLangOverride = e.target.value;
+    const nextLang =
+      state.readingLangOverride && state.readingLangOverride !== "auto"
+        ? state.readingLangOverride
+        : dominantLang;
+    if (nextLang !== "en" && state.readingStyle === "sat") {
+      state.readingStyle = "scientific";
+    }
+    renderStudyStage();
   });
 
   document.getElementById("generateReadingBtn")?.addEventListener("click", generateReadingPassage);
