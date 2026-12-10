@@ -52,6 +52,10 @@ let friendProfilesCache = [];
 let activeNudges = [];
 let sentNudgesToday = new Set();
 
+// Pending selection highlight state
+let pendingSelectionInfo = null;
+let selectionDebounceId = null;
+
 // Configure PDF.js worker
 if (window.pdfjsLib) {
   pdfjsLib.GlobalWorkerOptions.workerSrc =
@@ -272,12 +276,18 @@ const dismissNudgeBtn = document.getElementById("dismissNudgeBtn");
 const minWordsModalEl = document.getElementById("minWordsModal");
 const closeMinWordsModalBtn = document.getElementById("closeMinWordsModalBtn");
 
+const dblclickPopoverEl = document.getElementById("dblclickHighlightPopover");
+const dblclickWordPreviewEl = document.getElementById("dblclickWordPreview");
+const dblclickHighlightBtn = document.getElementById("dblclickHighlightBtn");
+
 const uploadLangSelect = document.getElementById("uploadLangSelect");
 const uploadBox = document.getElementById("uploadBox");
 const pdfUpload = document.getElementById("pdfUpload");
 const uploadStatusEl = document.getElementById("uploadStatus");
 const loadDemoBtn = document.getElementById("loadDemoBtn");
 const fileListEl = document.getElementById("fileList");
+const highlightsCountBadgeEl = document.getElementById("highlightsCountBadge");
+const highlightsFileListEl = document.getElementById("highlightsFileList");
 const selectedCountEl = document.getElementById("selectedCount");
 const dailyLimitInput = document.getElementById("dailyLimitInput");
 const applyDailyLimitBtn = document.getElementById("applyDailyLimitBtn");
@@ -308,6 +318,173 @@ function showMinWordsPopup() {
 
 function hideMinWordsPopup() {
   minWordsModalEl?.classList.add("hidden");
+}
+
+// ---------- Text-Selection / Drag Highlighting & Language Highlights Decks ----------
+function hideSelectionPopover() {
+  pendingSelectionInfo = null;
+  dblclickPopoverEl?.classList.add("hidden");
+  dblclickPopoverEl?.classList.remove("below");
+}
+
+function cleanSelectedTerm(rawText) {
+  const s = String(rawText || "").replace(/\s+/g, " ").trim();
+  const cleaned = s
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")
+    .trim();
+  if (!cleaned) return "";
+  if (cleaned.split(/\s+/).length > 4 || cleaned.length > 60) return "";
+  return cleaned;
+}
+
+function getOrCreateHighlightsDeck(langCode) {
+  const code = langCode && LANGUAGES[langCode] && langCode !== "auto" ? langCode : "en";
+  const deckId = `highlights-${code}`;
+  let deck = state.files.find((f) => f.id === deckId || (f.isHighlightsDeck && f.lang === code));
+
+  if (!deck) {
+    deck = {
+      id: deckId,
+      name: `Highlights (${getLangName(code)})`,
+      lang: code,
+      checked: true,
+      isHighlightsDeck: true,
+      words: []
+    };
+    state.files.push(deck);
+  } else {
+    deck.isHighlightsDeck = true;
+    deck.lang = code;
+    deck.name = `Highlights (${getLangName(code)})`;
+  }
+
+  return deck;
+}
+
+function findWordInHighlightsDeck(term, langCode) {
+  const deck = getOrCreateHighlightsDeck(langCode);
+  const norm = term.normalize("NFC").toLowerCase();
+  return {
+    deck,
+    wordObj: (deck.words || []).find((w) => w.word.normalize("NFC").toLowerCase() === norm) || null
+  };
+}
+
+function getAllHighlightedTermsLower() {
+  const set = new Set();
+  for (const f of state.files) {
+    if (!f?.isHighlightsDeck || !Array.isArray(f.words)) continue;
+    for (const w of f.words) {
+      if (w?.word) set.add(w.word.normalize("NFC").toLowerCase());
+    }
+  }
+  return set;
+}
+
+function toggleHighlightTerm(term, preferredLang = "en") {
+  const cleanTerm = cleanSelectedTerm(term);
+  if (!cleanTerm) return;
+
+  const langCode = resolveWordLang(cleanTerm, preferredLang);
+  const { deck, wordObj } = findWordInHighlightsDeck(cleanTerm, langCode);
+
+  if (wordObj) {
+    deck.words = deck.words.filter((w) => w.id !== wordObj.id);
+    setUploadStatus(`Removed "${cleanTerm}" from ${deck.name}.`);
+  } else {
+    const newWord = {
+      id: "hl-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
+      word: cleanTerm,
+      pos: "",
+      ipa: "",
+      definition: `Highlighted in ${getLangName(langCode)} during study`,
+      turkish: "",
+      example: "",
+      exampleAiGenerated: false,
+      satPassage: "",
+      satDistractors: [],
+      satAiGenerated: false,
+      defaultQuestions: {}
+    };
+    ensureSrs(newWord);
+    deck.words.push(newWord);
+    setUploadStatus(`Highlighted "${cleanTerm}" → saved to ${deck.name}.`);
+  }
+
+  hideSelectionPopover();
+  window.getSelection()?.removeAllRanges();
+  syncDailySession();
+  renderAll();
+}
+
+function evaluateCurrentTextSelection() {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+    hideSelectionPopover();
+    return;
+  }
+
+  const range = sel.getRangeAt(0);
+  const containerEl =
+    range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+      ? range.commonAncestorContainer
+      : range.commonAncestorContainer.parentElement;
+
+  if (
+    !containerEl ||
+    !studyStageEl?.contains(containerEl) ||
+    containerEl.closest("button, input, textarea, select, #dblclickHighlightPopover")
+  ) {
+    hideSelectionPopover();
+    return;
+  }
+
+  const cleaned = cleanSelectedTerm(sel.toString());
+  if (!cleaned) {
+    hideSelectionPopover();
+    return;
+  }
+
+  const rect = range.getBoundingClientRect();
+  if (!rect || (!rect.width && !rect.height)) {
+    hideSelectionPopover();
+    return;
+  }
+
+  const activeWords = getActiveWords(state.currentStep);
+  const fallbackLang =
+    activeWords[state.currentIndex]?.fileLang ||
+    (state.currentStep === 5 ? getDominantActiveLanguage(activeWords) : "en");
+  const langCode = resolveWordLang(cleaned, fallbackLang);
+  const { wordObj: alreadySaved } = findWordInHighlightsDeck(cleaned, langCode);
+
+  pendingSelectionInfo = {
+    term: cleaned,
+    langCode,
+    alreadySaved: Boolean(alreadySaved)
+  };
+
+  if (!dblclickPopoverEl || !dblclickWordPreviewEl || !dblclickHighlightBtn) return;
+
+  dblclickWordPreviewEl.textContent = cleaned;
+  dblclickHighlightBtn.textContent = alreadySaved ? "Remove Highlight" : "Highlight";
+  dblclickHighlightBtn.className = alreadySaved
+    ? "btn btn-ghost btn-sm"
+    : "btn btn-primary btn-sm";
+
+  const centerX = Math.max(90, Math.min(window.innerWidth - 90, rect.left + rect.width / 2));
+  const showBelow = rect.top < 64;
+  const topY = showBelow ? rect.bottom : rect.top;
+
+  dblclickPopoverEl.style.left = `${centerX}px`;
+  dblclickPopoverEl.style.top = `${topY}px`;
+  dblclickPopoverEl.classList.toggle("below", showBelow);
+  dblclickPopoverEl.classList.remove("hidden");
+}
+
+function scheduleSelectionEvaluation() {
+  if (selectionDebounceId) clearTimeout(selectionDebounceId);
+  selectionDebounceId = setTimeout(evaluateCurrentTextSelection, 60);
 }
 
 // ---------- Daily Streak Logic ----------
@@ -882,6 +1059,7 @@ function clearSentenceAudioCache() {
 function clearLocalWorkspace() {
   stopSocialLoops();
   clearSentenceAudioCache();
+  hideSelectionPopover();
   friendProfilesCache = [];
   activeNudges = [];
   sentNudgesToday.clear();
@@ -1808,6 +1986,32 @@ function bindEvents() {
     if (e.target === minWordsModalEl) hideMinWordsPopup();
   });
 
+  // Hold & drag text selection highlight popover
+  dblclickHighlightBtn?.addEventListener("click", () => {
+    if (!pendingSelectionInfo) return;
+    toggleHighlightTerm(pendingSelectionInfo.term, pendingSelectionInfo.langCode);
+  });
+
+  document.addEventListener("mouseup", (e) => {
+    if (dblclickPopoverEl?.contains(e.target)) return;
+    scheduleSelectionEvaluation();
+  });
+
+  document.addEventListener("touchend", (e) => {
+    if (dblclickPopoverEl?.contains(e.target)) return;
+    scheduleSelectionEvaluation();
+  });
+
+  document.addEventListener("selectionchange", () => {
+    scheduleSelectionEvaluation();
+  });
+
+  document.addEventListener("mousedown", (e) => {
+    if (!dblclickPopoverEl?.contains(e.target)) {
+      hideSelectionPopover();
+    }
+  });
+
   copyFriendCodeBtn?.addEventListener("click", async () => {
     if (!state.friendCode) return;
     try {
@@ -1976,9 +2180,15 @@ function bindEvents() {
   });
 
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && minWordsModalEl && !minWordsModalEl.classList.contains("hidden")) {
-      hideMinWordsPopup();
-      return;
+    if (e.key === "Escape") {
+      if (minWordsModalEl && !minWordsModalEl.classList.contains("hidden")) {
+        hideMinWordsPopup();
+        return;
+      }
+      if (dblclickPopoverEl && !dblclickPopoverEl.classList.contains("hidden")) {
+        hideSelectionPopover();
+        return;
+      }
     }
 
     const tag = document.activeElement?.tagName;
@@ -3283,6 +3493,7 @@ function renderAll() {
   renderFriendsUI();
   renderNudgeBanner();
   renderFileList();
+  renderHighlightsList();
   renderProgressStats();
   renderStudyStage();
 }
@@ -3302,12 +3513,14 @@ function renderFileList() {
   const activeWords = getActiveWords(1);
   selectedCountEl.textContent = `${activeWords.length} today`;
 
-  if (!state.files.length) {
+  const uploadedFiles = state.files.filter((f) => !f.isHighlightsDeck);
+
+  if (!uploadedFiles.length) {
     fileListEl.innerHTML = `<p class="muted-text">No files uploaded yet.</p>`;
     return;
   }
 
-  fileListEl.innerHTML = state.files
+  fileListEl.innerHTML = uploadedFiles
     .map(
       (file) => `
       <div class="file-item">
@@ -3332,7 +3545,48 @@ function renderFileList() {
     )
     .join("");
 
-  fileListEl.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+  bindFileItemHandlers(fileListEl);
+}
+
+function renderHighlightsList() {
+  if (!highlightsFileListEl || !highlightsCountBadgeEl) return;
+
+  const highlightDecks = state.files.filter((f) => f.isHighlightsDeck);
+  const totalSaved = highlightDecks.reduce(
+    (sum, d) => sum + (Array.isArray(d.words) ? d.words.length : 0),
+    0
+  );
+  highlightsCountBadgeEl.textContent = `${totalSaved} word${totalSaved === 1 ? "" : "s"}`;
+
+  if (!highlightDecks.length) {
+    highlightsFileListEl.innerHTML = `<p class="muted-text small-note">Hold and drag across any word while studying to highlight and save it by language.</p>`;
+    return;
+  }
+
+  highlightsFileListEl.innerHTML = highlightDecks
+    .map(
+      (deck) => `
+      <div class="file-item">
+        <div class="file-item-top">
+          <label>
+            <input type="checkbox" data-file-id="${escapeHtml(deck.id)}" ${deck.checked ? "checked" : ""} />
+            <div class="file-meta">
+              <span class="file-name" title="${escapeHtml(deck.name)}">${escapeHtml(getLangName(deck.lang || "en"))}</span>
+              <span class="file-count">${deck.words.length} highlighted word${deck.words.length === 1 ? "" : "s"}</span>
+            </div>
+          </label>
+          <button class="delete-file-btn" data-delete-id="${escapeHtml(deck.id)}" title="Remove highlights file" type="button">✕</button>
+        </div>
+      </div>
+    `
+    )
+    .join("");
+
+  bindFileItemHandlers(highlightsFileListEl);
+}
+
+function bindFileItemHandlers(containerEl) {
+  containerEl.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
     cb.addEventListener("change", () => {
       const target = state.files.find((f) => f.id === cb.dataset.fileId);
       if (target) target.checked = cb.checked;
@@ -3343,7 +3597,7 @@ function renderFileList() {
     });
   });
 
-  fileListEl.querySelectorAll(".file-lang-select").forEach((sel) => {
+  containerEl.querySelectorAll(".file-lang-select").forEach((sel) => {
     sel.addEventListener("change", () => {
       const target = state.files.find((f) => f.id === sel.dataset.langFileId);
       if (target) {
@@ -3354,7 +3608,7 @@ function renderFileList() {
     });
   });
 
-  fileListEl.querySelectorAll(".delete-file-btn").forEach((btn) => {
+  containerEl.querySelectorAll(".delete-file-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.files = state.files.filter((f) => f.id !== btn.dataset.deleteId);
       syncDailySession();
@@ -3393,6 +3647,7 @@ function renderProgressStats() {
 
 // ---------- Navigation & Step Management ----------
 function switchStep(step) {
+  hideSelectionPopover();
   state.currentStep = step;
   state.currentIndex = 0;
   state.isFlipped = false;
@@ -3409,6 +3664,7 @@ function nextCard() {
   const words = getActiveWords();
   if (!words.length) return;
   if (state.currentIndex < words.length - 1) {
+    hideSelectionPopover();
     state.currentIndex++;
     state.isFlipped = false;
     state.satError = "";
@@ -3420,6 +3676,7 @@ function nextCard() {
 
 function prevCard() {
   if (state.currentIndex > 0) {
+    hideSelectionPopover();
     state.currentIndex--;
     state.isFlipped = false;
     state.satError = "";
@@ -4590,8 +4847,49 @@ function buildWordMatchRegex(word, langCode = "en", globalFlag = false) {
 
 function highlightTargetWord(sentence, word, langCode = "en") {
   const safeSentence = escapeHtml(sentence);
-  const regex = buildWordMatchRegex(word, langCode, true);
-  return safeSentence.replace(regex, `<span class="highlight-word">$1</span>`);
+  const savedTerms = getAllHighlightedTermsLower();
+  const targetLower = String(word || "").normalize("NFC").toLowerCase();
+
+  const termsToWrap = new Map();
+  termsToWrap.set(targetLower, "highlight-word");
+  for (const hlTerm of savedTerms) {
+    if (!termsToWrap.has(hlTerm)) {
+      termsToWrap.set(hlTerm, "teal-user-highlight");
+    }
+  }
+
+  const ordered = Array.from(termsToWrap.entries()).sort((a, b) => b[0].length - a[0].length);
+  const matchers = ordered.map(([termStr, clsName]) => ({
+    clsName,
+    regex: buildWordMatchRegex(termStr, langCode, true)
+  }));
+
+  const spans = [];
+  for (const { clsName, regex } of matchers) {
+    regex.lastIndex = 0;
+    let m;
+    while ((m = regex.exec(safeSentence)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      const overlaps = spans.some((s) => !(end <= s.start || start >= s.end));
+      if (!overlaps) {
+        spans.push({ start, end, text: m[0], clsName });
+      }
+      if (m[0].length === 0) regex.lastIndex++;
+    }
+  }
+
+  spans.sort((a, b) => a.start - b.start);
+
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    out += safeSentence.slice(cursor, span.start);
+    out += `<span class="${span.clsName}">${span.text}</span>`;
+    cursor = span.end;
+  }
+  out += safeSentence.slice(cursor);
+  return out;
 }
 
 function shuffleArray(arr) {
