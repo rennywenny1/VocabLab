@@ -11,7 +11,7 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Sidebar: Account, Friends, File Library, Daily Queue, Translation & AI Setup -->
+    <!-- Sidebar: Account, Friends, File Library, Highlights, Daily Queue, Translation & AI Setup -->
     <aside class="sidebar">
       <div class="brand">
         <h1>VocabLab!</h1>
@@ -145,15 +145,6 @@
           <p class="muted-text">No files uploaded yet.</p>
         </div>
       </section>
-<section class="panel">
-        <div class="panel-header">
-          <h2>2. Select Files to Study</h2>
-          <span id="selectedCount" class="badge">0 today</span>
-        </div>
-        <div id="fileList" class="file-list">
-          <p class="muted-text">No files uploaded yet.</p>
-        </div>
-      </section>
 
       <section id="highlightsPanel" class="panel">
         <div class="panel-header">
@@ -165,9 +156,6 @@
         </div>
       </section>
 
-      <section class="panel">
-        <div class="panel-header">
-          <h2>3. Daily Goal &amp; Progress</h2>
       <section class="panel">
         <div class="panel-header">
           <h2>3. Daily Goal &amp; Progress</h2>
@@ -311,6 +299,11 @@
       <button id="closeMinWordsModalBtn" class="modal-close-btn" type="button" aria-label="Close">✕</button>
       <p id="minWordsModalText" class="modal-message">Come on, you've got this!</p>
     </div>
+  </div>
+
+  <div id="dblclickHighlightPopover" class="dblclick-highlight-popover hidden" role="dialog" aria-label="Highlight word">
+    <span id="dblclickWordPreview" class="dblclick-word-preview"></span>
+    <button id="dblclickHighlightBtn" class="btn btn-primary btn-sm" type="button">Highlight</button>
   </div>
 
   <script type="module" src="project.js"></script>
