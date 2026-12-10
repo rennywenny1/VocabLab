@@ -1831,6 +1831,43 @@ select {
 @media (max-width: 640px) {
   .stepper {
     grid-template-columns: repeat(5, minmax(96px, 1fr));
+    /* ---------- Double-Click Word Highlight Popover ---------- */
+.dblclick-highlight-popover {
+  position: fixed;
+  z-index: 1100;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1.5px solid var(--primary);
+  box-shadow: var(--shadow-md);
+  transform: translate(-50%, calc(-100% - 10px));
+}
+
+.dblclick-highlight-popover.below {
+  transform: translate(-50%, 10px);
+}
+
+.dblclick-word-preview {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  max-width: 140px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.teal-user-highlight {
+  background: #ccfbf1;
+  color: #0f766e;
+  border-bottom: 2px solid #14b8a6;
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-weight: 600;
+}
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
   }
