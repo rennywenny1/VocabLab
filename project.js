@@ -641,14 +641,18 @@ async function sendNudgeToFriend(friendProfile) {
   }
 
   try {
-    await setDoc(doc(db, "nudges", nudgeId), {
-      fromUid: currentUser.uid,
-      fromName: currentUser.displayName || currentUser.email?.split("@")[0] || "A friend",
-      toUid: friendProfile.uid,
-      date: today,
-      seen: false,
-      createdAt: new Date().toISOString()
-    });
+    await setDoc(
+      doc(db, "nudges", nudgeId),
+      {
+        fromUid: currentUser.uid,
+        fromName: currentUser.displayName || currentUser.email?.split("@")[0] || "A friend",
+        toUid: friendProfile.uid,
+        date: today,
+        seen: false,
+        createdAt: new Date().toISOString()
+      },
+      { merge: true }
+    );
 
     sentNudgesToday.add(friendProfile.uid);
     setFriendsStatus(`Nudged ${friendProfile.displayName}! They will see it when they log in.`);
@@ -3873,22 +3877,26 @@ function renderStep4(w, todayWords, allCheckedWords) {
       correct: false,
       options: buildSatOptions(
         wordWithDistractors,
-        allCheckedWords.length >= 4 ? allCheckedWords : todayWords
+        allCheckedWords.length >= 4 ? allCheckedWords : todayWords,
+        todayWords
       )
     };
   }
 
   const ss = state.satResults[w.id];
   const hasKey = Boolean((state.settings.geminiApiKey || "").trim());
+  const normalizedTargetLabel = normalizeChoiceCasing(w.word);
 
-  const displayBlank = ss.answered ? escapeHtml(w.word) : "&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;";
+  const displayBlank = ss.answered
+    ? escapeHtml(normalizedTargetLabel)
+    : "&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;";
   const formattedPassage = escapeHtml(passageRaw).replace(
     /_{3,}/g,
     `<span class="sat-blank">${displayBlank}</span>`
   );
   const spokenQuestionText = passageRaw.replace(
     /_{3,}/g,
-    ss.answered ? w.word : "blank"
+    ss.answered ? normalizedTargetLabel : "blank"
   );
 
   const transKey = `${w.id}::${effectiveMode}::${level}::${targetLang}`;
@@ -4468,56 +4476,77 @@ function renderStep5(words) {
   document.getElementById("restartStep1Btn")?.addEventListener("click", () => switchStep(1));
 }
 
-function buildSatOptions(targetWordObj, wordPool) {
-  const distractors = new Set();
+function normalizeChoiceCasing(choice) {
+  const clean = String(choice || "").trim();
+  if (!clean) return "";
+  if (/^[\p{Lu}]{2,4}$/u.test(clean)) return clean;
+  return clean.toLowerCase();
+}
+
+function buildSatOptions(targetWordObj, wordPool, todayWords = []) {
+  const distractors = [];
+  const seenLower = new Set();
   const targetLower = targetWordObj.word.normalize("NFC").toLowerCase();
   const targetLang = resolveWordLang(targetWordObj.word, targetWordObj.fileLang);
 
-  (targetWordObj.satDistractors || []).forEach((d) => {
-    if (d && d.normalize("NFC").toLowerCase() !== targetLower) {
-      distractors.add(d);
+  const addCandidate = (rawWord) => {
+    if (distractors.length >= 3) return false;
+    const trimmed = String(rawWord || "").trim();
+    if (!trimmed) return false;
+    const normKey = trimmed.normalize("NFC").toLowerCase();
+    if (normKey === targetLower || seenLower.has(normKey)) return false;
+    seenLower.add(normKey);
+    distractors.push(trimmed);
+    return true;
+  };
+
+  // 1. Prioritize distractors from TODAY'S words (same language first)
+  const todaySameLang = shuffleArray(
+    (Array.isArray(todayWords) ? todayWords : []).filter(
+      (item) =>
+        item.word.normalize("NFC").toLowerCase() !== targetLower &&
+        resolveWordLang(item.word, item.fileLang) === targetLang
+    )
+  );
+
+  for (const item of todaySameLang) {
+    if (distractors.length >= 3) break;
+    if (targetWordObj.pos && item.pos && item.pos === targetWordObj.pos) {
+      addCandidate(item.word);
     }
-  });
-
-  const sameLangPool = wordPool.filter(
-    (item) =>
-      item.word.normalize("NFC").toLowerCase() !== targetLower &&
-      resolveWordLang(item.word, item.fileLang) === targetLang
-  );
-
-  const samePosWords = shuffleArray(
-    sameLangPool
-      .filter((item) => targetWordObj.pos && item.pos === targetWordObj.pos)
-      .map((item) => item.word)
-  );
-  for (const w of samePosWords) {
-    if (distractors.size >= 3) break;
-    distractors.add(w);
   }
 
-  for (const w of shuffleArray(sameLangPool.map((item) => item.word))) {
-    if (distractors.size >= 3) break;
-    distractors.add(w);
+  for (const item of todaySameLang) {
+    if (distractors.length >= 3) break;
+    addCandidate(item.word);
   }
 
-  const otherDeckWords = shuffleArray(
-    wordPool
-      .map((item) => item.word)
-      .filter((w) => w.normalize("NFC").toLowerCase() !== targetLower)
+  if (distractors.length < 2) {
+    for (const item of shuffleArray(Array.isArray(todayWords) ? todayWords : [])) {
+      if (distractors.length >= 3) break;
+      addCandidate(item.word);
+    }
+  }
+
+  // 2. Fill remaining slots from other checked words or fallback distractors if needed
+  const sameLangPool = shuffleArray(
+    (Array.isArray(wordPool) ? wordPool : []).filter(
+      (item) =>
+        item.word.normalize("NFC").toLowerCase() !== targetLower &&
+        resolveWordLang(item.word, item.fileLang) === targetLang
+    )
   );
-  for (const w of otherDeckWords) {
-    if (distractors.size >= 3) break;
-    distractors.add(w);
+  for (const item of sameLangPool) {
+    if (distractors.length >= 3) break;
+    addCandidate(item.word);
   }
 
   for (const w of shuffleArray(FALLBACK_DISTRACTORS)) {
-    if (distractors.size >= 3) break;
-    if (w.toLowerCase() !== targetLower) {
-      distractors.add(w);
-    }
+    if (distractors.length >= 3) break;
+    if (targetLang === "en") addCandidate(w);
   }
 
-  return shuffleArray([targetWordObj.word, ...Array.from(distractors).slice(0, 3)]);
+  return shuffleArray([targetWordObj.word, ...distractors.slice(0, 3)]).map(normalizeChoiceCasing);
 }
 
 // ---------- Shared Navigation Bar ----------
