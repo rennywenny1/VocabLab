@@ -6,13 +6,14 @@
   <title>VocabLab!</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230d9488'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-family='system-ui,sans-serif' font-weight='800' font-size='28' fill='%23ffffff'%3EVL!%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="project.css" />
-  <!-- PDF.js for reading uploaded PDF files & books directly in the browser -->
+  <!-- PDF.js for reading uploaded PDF word lists & books directly in the browser -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 </head>
 <body>
-  <div id="navDrawerBackdrop" class="nav-drawer-backdrop hidden" aria-hidden="true"></div>
+  <!-- Slide-out Navigation Drawer & Backdrop -->
+  <div id="navDrawerBackdrop" class="nav-drawer-backdrop" aria-hidden="true"></div>
 
-  <nav id="navDrawer" class="nav-drawer hidden" aria-label="Primary menu">
+  <nav id="navDrawer" class="nav-drawer" aria-label="Primary menu" aria-hidden="true">
     <div class="nav-drawer-header">
       <strong>VocabLab Menu</strong>
       <button id="closeNavDrawerBtn" class="modal-close-btn" type="button" aria-label="Close menu">✕</button>
@@ -44,6 +45,7 @@
             type="button"
             aria-label="Open menu"
             aria-expanded="false"
+            aria-controls="navDrawer"
           >
             ☰
           </button>
@@ -186,7 +188,7 @@
           <span id="highlightsCountBadge" class="badge">0 words</span>
         </div>
         <div id="highlightsFileList" class="file-list">
-          <p class="muted-text small-note">Hold and drag across any word while studying to highlight and save it by language.</p>
+          <p class="muted-text small-note">Hold and drag across any word while studying or reading a book to highlight and save it.</p>
         </div>
       </section>
 
@@ -259,7 +261,7 @@
       <section class="panel">
         <h2>5. AI Setup</h2>
         <p class="muted-text small-note">
-          AI calls route through your configured serverless endpoint when set, with optional local key fallback for development.
+          AI calls route through your configured serverless endpoint when set, with optional local key fallback for testing.
         </p>
         <div class="api-key-row">
           <input
@@ -298,7 +300,7 @@
           <div>
             <h2>Upload Word List</h2>
             <p class="muted-text small-note" style="margin:0;">
-              Import vocabulary decks or load the sample deck to practice across the 5-step study flow.
+              Import 2-column PDF/TXT vocabulary decks or load the sample SAT deck to practice in the 5-step study flow.
             </p>
           </div>
           <button id="backFromUploadBtn" class="btn btn-ghost btn-sm" type="button">← Back to Study</button>
@@ -316,13 +318,16 @@
             </p>
           </div>
           <div class="subview-header-actions">
-            <label class="btn btn-secondary btn-sm" for="bookPdfInput">
-              + Upload Book PDF
-            </label>
-            <input type="file" id="bookPdfInput" accept=".pdf,application/pdf" style="display:none;" />
             <button id="backFromReaderBtn" class="btn btn-ghost btn-sm" type="button">← Back to Study</button>
           </div>
         </div>
+
+        <div id="bookUploadBox" class="upload-box" role="button" tabindex="0">
+          <span class="upload-icon">+</span>
+          <span>Click or drop a PDF book to read</span>
+          <small>Stored locally in IndexedDB • Highlighted words and all their forms stay highlighted across upcoming pages</small>
+        </div>
+        <input type="file" id="bookPdfInput" accept=".pdf,application/pdf" style="display:none;" />
 
         <div id="bookReaderStatus" class="status-text"></div>
         <div id="savedBooksBar" class="saved-books-bar"></div>
@@ -330,7 +335,7 @@
           <div class="study-card empty-state">
             <h3>No PDF Book Loaded</h3>
             <p class="muted-text">
-              Upload a PDF book (such as <em>Crime and Punishment</em>) above to flip pages and highlight words across upcoming pages.
+              Upload any PDF book (such as <em>Crime and Punishment</em>) above. Highlighting a word like <strong>elucidate</strong> automatically highlights <strong>elucidate</strong>, <strong>elucidated</strong>, <strong>elucidating</strong>, and related forms on upcoming pages.
             </p>
           </div>
         </div>
