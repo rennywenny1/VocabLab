@@ -7,5 +7,5 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("fetch", () => {
-  // Allow requests to go to the network normally
+  // Pass network requests through normally
 });
