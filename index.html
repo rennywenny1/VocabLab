@@ -18,6 +18,7 @@
       <strong>VocabLab Menu</strong>
       <button id="closeNavDrawerBtn" class="modal-close-btn" type="button" aria-label="Close menu">✕</button>
     </div>
+
     <div class="nav-drawer-items">
       <button class="drawer-nav-btn active" data-view="study" type="button">
         <span>📚</span>
@@ -32,10 +33,58 @@
         <span>Book Reader</span>
       </button>
     </div>
+
+    <section class="panel drawer-panel">
+      <h2>Translation &amp; Context</h2>
+      <div class="field-row">
+        <label for="targetLangSelect" class="small-note muted-text">Translate into:</label>
+        <select id="targetLangSelect" class="select-input">
+          <option value="tr" selected>Turkish (Türkçe)</option>
+          <option value="en">English</option>
+          <option value="es">Spanish (Español)</option>
+          <option value="it">Italian (Italiano)</option>
+          <option value="ko">Korean (한국어)</option>
+          <option value="fr">French (Français)</option>
+          <option value="de">German (Deutsch)</option>
+          <option value="ja">Japanese (日本語)</option>
+          <option value="ar">Arabic (العربية)</option>
+          <option value="ru">Russian (Русский)</option>
+        </select>
+      </div>
+      <p class="muted-text small-note">
+        Fetches translations, pronunciation/romanization, and contextual example sentences for today's words.
+      </p>
+      <button id="enrichBtn" class="btn btn-primary full-width" type="button">
+        Enrich Today's Words
+      </button>
+      <div id="enrichStatus" class="status-text"></div>
+    </section>
+
+    <section class="panel drawer-panel">
+      <h2>AI Setup</h2>
+      <p class="muted-text small-note">
+        AI calls route through your configured serverless endpoint when set, with optional local key fallback for testing.
+      </p>
+      <div class="api-key-row">
+        <input
+          type="password"
+          id="geminiApiKeyInput"
+          class="text-input"
+          placeholder="Optional local Gemini API key..."
+          autocomplete="off"
+        />
+        <button id="toggleApiKeyBtn" class="btn btn-ghost btn-sm" type="button" title="Show or hide key">Show</button>
+      </div>
+      <div class="api-key-actions">
+        <button id="saveApiKeyBtn" class="btn btn-primary btn-sm" type="button">Save Key</button>
+        <button id="clearApiKeyBtn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+      </div>
+      <div id="apiKeyStatus" class="status-text"></div>
+    </section>
   </nav>
 
   <div class="app-shell">
-    <!-- Sidebar: Account, Friends, File Library, Highlights, Daily Queue, Translation & AI Setup -->
+    <!-- Sidebar: Account, Friends, File Library, Highlights & Daily Queue -->
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-left">
@@ -176,54 +225,6 @@
             <span id="tomorrowCount" class="stat-value">0 words</span>
           </div>
         </div>
-      </section>
-
-      <section class="panel">
-        <h2>Translation &amp; Context</h2>
-        <div class="field-row">
-          <label for="targetLangSelect" class="small-note muted-text">Translate into:</label>
-          <select id="targetLangSelect" class="select-input">
-            <option value="tr" selected>Turkish (Türkçe)</option>
-            <option value="en">English</option>
-            <option value="es">Spanish (Español)</option>
-            <option value="it">Italian (Italiano)</option>
-            <option value="ko">Korean (한국어)</option>
-            <option value="fr">French (Français)</option>
-            <option value="de">German (Deutsch)</option>
-            <option value="ja">Japanese (日本語)</option>
-            <option value="ar">Arabic (العربية)</option>
-            <option value="ru">Russian (Русский)</option>
-          </select>
-        </div>
-        <p class="muted-text small-note">
-          Fetches translations, pronunciation/romanization, and contextual example sentences for today's words.
-        </p>
-        <button id="enrichBtn" class="btn btn-primary full-width" type="button">
-          Enrich Today's Words
-        </button>
-        <div id="enrichStatus" class="status-text"></div>
-      </section>
-
-      <section class="panel">
-        <h2>AI Setup</h2>
-        <p class="muted-text small-note">
-          AI calls route through your configured serverless endpoint when set, with optional local key fallback for testing.
-        </p>
-        <div class="api-key-row">
-          <input
-            type="password"
-            id="geminiApiKeyInput"
-            class="text-input"
-            placeholder="Optional local Gemini API key..."
-            autocomplete="off"
-          />
-          <button id="toggleApiKeyBtn" class="btn btn-ghost btn-sm" type="button" title="Show or hide key">Show</button>
-        </div>
-        <div class="api-key-actions">
-          <button id="saveApiKeyBtn" class="btn btn-primary btn-sm" type="button">Save Key</button>
-          <button id="clearApiKeyBtn" class="btn btn-ghost btn-sm" type="button">Clear</button>
-        </div>
-        <div id="apiKeyStatus" class="status-text"></div>
       </section>
     </aside>
 
