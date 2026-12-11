@@ -120,16 +120,17 @@ select {
   top: 0;
   left: 0;
   bottom: 0;
-  width: 275px;
-  max-width: 85vw;
+  width: 300px;
+  max-width: 88vw;
   z-index: 1210;
   background: var(--surface);
   border-right: 1px solid var(--border);
   box-shadow: var(--shadow-md);
-  padding: 18px 16px;
+  padding: 18px 16px 28px;
   display: flex;
   flex-direction: column;
   gap: 14px;
+  overflow-y: auto;
   transform: translateX(-100%);
   opacity: 0.85;
   visibility: hidden;
@@ -185,6 +186,12 @@ select {
   background: var(--primary);
   border-color: var(--primary);
   color: #ffffff;
+}
+
+.drawer-panel .small-note {
+  font-size: 0.78rem;
+  line-height: 1.4;
+  margin-bottom: 6px;
 }
 
 /* ---------- Layout Shell ---------- */
@@ -282,7 +289,7 @@ select {
   }
 }
 
-/* ---------- Sidebar Panels ---------- */
+/* ---------- Panels ---------- */
 .panel {
   background: var(--surface-alt);
   border: 1px solid var(--border);
@@ -315,15 +322,15 @@ select {
   margin-bottom: 6px;
 }
 
-.sidebar code {
+.subview-card code {
   display: block !important;
-  font-size: 0.74rem !important;
-  line-height: 1.38 !important;
-  background: var(--surface) !important;
+  font-size: 0.78rem !important;
+  line-height: 1.42 !important;
+  background: var(--surface-alt) !important;
   border: 1px solid var(--border) !important;
   border-radius: var(--radius-sm) !important;
-  padding: 6px 8px !important;
-  margin-bottom: 8px !important;
+  padding: 8px 10px !important;
+  margin-bottom: 10px !important;
   color: var(--text-secondary);
 }
 
@@ -696,7 +703,7 @@ select {
 }
 
 .field-row .select-input {
-  max-width: 165px;
+  max-width: 155px;
 }
 
 .select-input:focus,
