@@ -358,7 +358,7 @@ function hideMinWordsPopup() {
   minWordsModalEl?.classList.add("hidden");
 }
 
-// ---------- Word-Form Matching & Hook (onWordHighlighted) ----------
+// ---------- Word-Form Matching, Language Highlights & Hook (onWordHighlighted) ----------
 function getWordStemRoot(word) {
   const w = String(word || "").trim().normalize("NFC").toLowerCase();
   if (w.length <= 4) return w;
@@ -461,36 +461,68 @@ function isWordCrossPageHighlighted(word) {
   return false;
 }
 
-function onWordHighlighted({ word, langCode = "en", pageNumber = null, bookId = null }) {
-  const cleanTerm = cleanSelectedTerm(word);
-  if (!cleanTerm) return;
+function findExistingWordDetails(term, langCode) {
+  const norm = term.normalize("NFC").toLowerCase();
+  const root = getWordStemRoot(norm);
 
-  const resolvedLang = resolveWordLang(cleanTerm, langCode);
-  const { deck, wordObj } = findWordInHighlightsDeck(cleanTerm, resolvedLang);
+  for (const f of state.files) {
+    if (!Array.isArray(f?.words)) continue;
+    const match = f.words.find((w) => {
+      const wNorm = String(w?.word || "").normalize("NFC").toLowerCase();
+      return (
+        wNorm === norm ||
+        (resolveWordLang(w.word, f.lang || "en") === langCode && getWordStemRoot(w.word) === root)
+      );
+    });
+    if (match) return match;
+  }
+  return null;
+}
 
-  if (!wordObj) {
-    const newWord = {
+function saveWordToLanguageHighlightsDeck(
+  term,
+  preferredLang = "en",
+  { checkDeck = true, pageNumber = null, bookId = null } = {}
+) {
+  const cleanTerm = cleanSelectedTerm(term);
+  if (!cleanTerm) return null;
+
+  const langCode = resolveWordLang(cleanTerm, preferredLang);
+  const { deck, wordObj } = findWordInHighlightsDeck(cleanTerm, langCode);
+
+  if (checkDeck) {
+    deck.checked = true;
+  }
+
+  let targetWordObj = wordObj;
+  if (!targetWordObj) {
+    const existingDetails = findExistingWordDetails(cleanTerm, langCode);
+    targetWordObj = {
       id: "hl-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
       word: cleanTerm,
-      pos: "",
-      ipa: "",
-      definition: bookId
-        ? `Highlighted in book (page ${pageNumber || 1}) — includes word forms`
-        : `Highlighted in ${getLangName(resolvedLang)} during study`,
-      turkish: "",
-      turkishLang: "",
-      example: "",
-      exampleAiGenerated: false,
-      satPassage: "",
-      satDistractors: [],
-      satAiGenerated: false,
-      defaultQuestions: {}
+      pos: existingDetails?.pos || "",
+      ipa: existingDetails?.ipa || "",
+      definition:
+        existingDetails?.definition ||
+        (bookId
+          ? `Highlighted in book (page ${pageNumber || 1}) — includes word forms`
+          : `Saved from Reading in ${getLangName(langCode)}`),
+      turkish: existingDetails?.turkish || "",
+      turkishLang: existingDetails?.turkishLang || "",
+      example: existingDetails?.example || "",
+      exampleAiGenerated: Boolean(existingDetails?.exampleAiGenerated),
+      satPassage: existingDetails?.satPassage || "",
+      satDistractors: Array.isArray(existingDetails?.satDistractors)
+        ? [...existingDetails.satDistractors]
+        : [],
+      satAiGenerated: Boolean(existingDetails?.satAiGenerated),
+      defaultQuestions:
+        existingDetails?.defaultQuestions && typeof existingDetails.defaultQuestions === "object"
+          ? { ...existingDetails.defaultQuestions }
+          : {}
     };
-    ensureSrs(newWord);
-    deck.words.push(newWord);
-    if (state.currentStep === 5) {
-      state.selectedReadingWordId = newWord.id;
-    }
+    ensureSrs(targetWordObj);
+    deck.words.push(targetWordObj);
   }
 
   const lower = cleanTerm.normalize("NFC").toLowerCase();
@@ -501,6 +533,20 @@ function onWordHighlighted({ word, langCode = "en", pageNumber = null, bookId = 
   syncDailySession();
   saveState();
   renderAll();
+  return { deck, wordObj: targetWordObj, langCode };
+}
+
+function onWordHighlighted({ word, langCode = "en", pageNumber = null, bookId = null }) {
+  const saved = saveWordToLanguageHighlightsDeck(word, langCode, {
+    checkDeck: true,
+    pageNumber,
+    bookId
+  });
+  if (!saved) return;
+
+  if (state.currentStep === 5) {
+    state.selectedReadingWordId = saved.wordObj.id;
+  }
   if (activeView === "reader" && activeBookRecord) {
     renderBookReaderPage();
   }
@@ -1067,30 +1113,38 @@ function toggleHighlightTerm(term, preferredLang = "en") {
 
   if (wordObj || isWordCrossPageHighlighted(cleanTerm)) {
     removeCrossPageHighlight(cleanTerm);
-    setUploadStatus(`Removed "${cleanTerm}" and its word forms from highlights.`);
+    setUploadStatus(`Removed "${cleanTerm}" from Highlights (${getLangName(langCode)}).`);
   } else {
-    onWordHighlighted({
-      word: cleanTerm,
-      langCode,
+    const saved = saveWordToLanguageHighlightsDeck(cleanTerm, langCode, {
+      checkDeck: true,
       pageNumber: activeView === "reader" ? activeBookPage : null,
       bookId: activeView === "reader" ? activeBookRecord?.id || null : null
     });
+
+    if (saved && state.currentStep === 5) {
+      state.selectedReadingWordId = saved.wordObj.id;
+      renderStudyStage();
+    }
+    if (saved && activeView === "reader" && activeBookRecord) {
+      renderBookReaderPage();
+    }
+
     setUploadStatus(
-      `Highlighted "${cleanTerm}" (and word forms) → saved to Highlights (${getLangName(langCode)}).`
+      `Saved "${cleanTerm}" to Highlights (${getLangName(langCode)}) — checked for study.`
     );
 
-    if (state.currentStep === 5 && state.selectedReadingWordId) {
+    if (saved?.wordObj) {
       const targetLang = state.settings.targetLang || "tr";
-      const savedObj = state.files
-        .flatMap((f) =>
-          (f.words || []).map((w) => ({ ...w, fileId: f.id, fileLang: f.lang || "en" }))
-        )
-        .find((w) => w.id === state.selectedReadingWordId);
+      const enrichedObj = {
+        ...saved.wordObj,
+        fileId: saved.deck.id,
+        fileLang: saved.langCode
+      };
       if (
-        savedObj &&
-        (!savedObj.turkish || (savedObj.turkishLang && savedObj.turkishLang !== targetLang))
+        !enrichedObj.turkish ||
+        (enrichedObj.turkishLang && enrichedObj.turkishLang !== targetLang)
       ) {
-        fetchLookupWordTranslation(savedObj);
+        fetchLookupWordTranslation(enrichedObj);
       }
     }
   }
@@ -1136,7 +1190,9 @@ function evaluateCurrentTextSelection() {
   const activeWords = getActiveWords(state.currentStep);
   const fallbackLang =
     activeWords[state.currentIndex]?.fileLang ||
-    (state.currentStep === 5 ? getDominantActiveLanguage(activeWords) : "en");
+    (state.currentStep === 5
+      ? state.dailySession.readingPassage?.language || getDominantActiveLanguage(activeWords)
+      : "en");
   const langCode = resolveWordLang(cleaned, fallbackLang);
   const { wordObj: alreadySaved } = findWordInHighlightsDeck(cleaned, langCode);
 
@@ -4447,7 +4503,9 @@ function analyzeAndHighlightPassage(paragraphs, words) {
     const langCode = resolveWordLang(w.word, w.fileLang);
     return {
       wordObj: w,
-      regex: buildWordMatchRegex(w.word, langCode, true)
+      regex: w.isUserHighlight
+        ? buildWordFamilyRegex(w.word, langCode, true)
+        : buildWordMatchRegex(w.word, langCode, true)
     };
   });
 
@@ -4571,7 +4629,7 @@ function renderHighlightsList() {
   highlightsCountBadgeEl.textContent = `${totalSaved} word${totalSaved === 1 ? "" : "s"}`;
 
   if (!highlightDecks.length) {
-    highlightsFileListEl.innerHTML = `<p class="muted-text small-note">Hold and drag across any word while studying to highlight and save it by language.</p>`;
+    highlightsFileListEl.innerHTML = `<p class="muted-text small-note">Hold and drag across any word while studying or reading to highlight and save it by language.</p>`;
     return;
   }
 
@@ -5623,6 +5681,13 @@ function renderStep5(words) {
     selectedWord?.turkish && (!selectedWord.turkishLang || selectedWord.turkishLang === targetLang)
   );
 
+  const selectedWordLang = selectedWord
+    ? resolveWordLang(selectedWord.word, passage?.language || selectedWord.fileLang)
+    : "en";
+  const isSelectedInHighlights = selectedWord
+    ? Boolean(findWordInHighlightsDeck(selectedWord.word, selectedWordLang).wordObj)
+    : false;
+
   const lookupBarHtml = selectedWord
     ? `
       <div id="readingLookupBar" class="reading-lookup-bar">
@@ -5642,6 +5707,17 @@ function renderStep5(words) {
               isTranslatingLookup ? "disabled" : ""
             }>
               ${isTranslatingLookup ? "Translating..." : `Translate (${escapeHtml(targetLangName)})`}
+            </button>
+            <button
+              id="lookupSaveHighlightBtn"
+              class="btn ${isSelectedInHighlights ? "btn-ghost" : "btn-primary"} btn-sm"
+              type="button"
+            >
+              ${
+                isSelectedInHighlights
+                  ? `Saved in Highlights (${escapeHtml(getLangName(selectedWordLang))}) ✓`
+                  : `Save to Highlights (${escapeHtml(getLangName(selectedWordLang))})`
+              }
             </button>
           </div>
           <button id="closeLookupBtn" class="btn btn-ghost btn-sm" type="button">✕</button>
@@ -5785,7 +5861,7 @@ function renderStep5(words) {
 
           <div class="usage-tracker-card">
             <div class="usage-tracker-header">
-              <span class="section-label" style="margin:0;">Daily Word Tracker (Click any word for definition &amp; pronunciation)</span>
+              <span class="section-label" style="margin:0;">Daily Word Tracker (Click any word for definition, translation &amp; Highlights)</span>
               <span class="schedule-pill">${coveredCount} / ${words.length} covered</span>
             </div>
             <div class="usage-chips">
@@ -5812,7 +5888,7 @@ function renderStep5(words) {
             <p class="muted-text">
               Generate a level-matched passage (${escapeHtml(
                 activePreset.targetRange
-              )}) weaving all <strong>${words.length}</strong> of today's daily words into natural context. Click any highlighted word while reading to see its meaning, translation, and pronunciation.
+              )}) weaving all <strong>${words.length}</strong> of today's daily words into natural context. Highlight any word while reading to save it to your language Highlights deck and tick it to study.
             </p>
           </div>
         `
@@ -5868,6 +5944,27 @@ function renderStep5(words) {
     if (selectedWord) fetchLookupWordTranslation(selectedWord);
   });
 
+  document.getElementById("lookupSaveHighlightBtn")?.addEventListener("click", () => {
+    if (!selectedWord) return;
+    if (isSelectedInHighlights) {
+      removeCrossPageHighlight(selectedWord.word);
+      setUploadStatus(
+        `Removed "${selectedWord.word}" from Highlights (${getLangName(selectedWordLang)}).`
+      );
+    } else {
+      const saved = saveWordToLanguageHighlightsDeck(selectedWord.word, selectedWordLang, {
+        checkDeck: true
+      });
+      if (saved) {
+        state.selectedReadingWordId = saved.wordObj.id;
+        renderStudyStage();
+        setUploadStatus(
+          `Saved "${selectedWord.word}" to Highlights (${getLangName(selectedWordLang)}) — checked for study.`
+        );
+      }
+    }
+  });
+
   document.getElementById("closeLookupBtn")?.addEventListener("click", () => {
     state.selectedReadingWordId = null;
     renderStudyStage();
@@ -5888,6 +5985,8 @@ function renderStep5(words) {
 
   studyStageEl.querySelectorAll(".reading-highlight").forEach((btn) => {
     btn.addEventListener("click", () => {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 1) return;
       handleStep5WordSelection(btn.dataset.readingWordId);
     });
   });
