@@ -63,6 +63,116 @@ select {
   margin: 0 0 10px;
 }
 
+/* ---------- Top-Left Hamburger Menu & Navigation Drawer ---------- */
+.brand-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hamburger-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 1.15rem;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.hamburger-btn:hover {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.nav-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(15, 23, 42, 0.38);
+}
+
+.nav-drawer {
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 270px;
+  max-width: 85vw;
+  z-index: 1210;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  box-shadow: var(--shadow-md);
+  padding: 18px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  animation: drawerSlideIn 0.18s ease-out;
+}
+
+@keyframes drawerSlideIn {
+  from {
+    transform: translateX(-14px);
+    opacity: 0.7;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.nav-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.nav-drawer-items {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.drawer-nav-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 0.92rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.drawer-nav-btn:hover {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.drawer-nav-btn.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+
 /* ---------- Layout Shell ---------- */
 .app-shell {
   display: grid;
@@ -798,7 +908,7 @@ select {
   flex: 1;
 }
 
-/* ---------- Main Workspace & 5-Step Stepper ---------- */
+/* ---------- Main Workspace, Subviews & 5-Step Stepper ---------- */
 .workspace {
   padding: 24px 32px 48px;
   max-width: 960px;
@@ -807,6 +917,185 @@ select {
   display: flex;
   flex-direction: column;
   gap: 18px;
+}
+
+#studyFlowContainer {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.subview-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 24px 26px;
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.subview-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.subview-header h2 {
+  margin: 0 0 4px;
+  font-size: 1.35rem;
+}
+
+.subview-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.saved-books-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.book-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-alt);
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.book-chip.active {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary-hover);
+}
+
+.book-reader-sheet {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  transition: transform 0.24s ease, opacity 0.24s ease;
+}
+
+.book-reader-sheet.turning-next {
+  animation: pageTurnNext 0.26s ease;
+}
+
+.book-reader-sheet.turning-prev {
+  animation: pageTurnPrev 0.26s ease;
+}
+
+@keyframes pageTurnNext {
+  0% {
+    opacity: 0.45;
+    transform: translateX(14px) rotateY(-3deg);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) rotateY(0);
+  }
+}
+
+@keyframes pageTurnPrev {
+  0% {
+    opacity: 0.45;
+    transform: translateX(-14px) rotateY(3deg);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) rotateY(0);
+  }
+}
+
+.book-reader-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.book-canvas-wrap {
+  display: flex;
+  justify-content: center;
+  background: #e6f0ee;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  overflow-x: auto;
+}
+
+.book-canvas-wrap canvas {
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+  box-shadow: var(--shadow-sm);
+}
+
+.book-text-layer {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 18px 20px;
+  font-family: Georgia, "Times New Roman", "Noto Serif", serif;
+  font-size: 1.04rem;
+  line-height: 1.85;
+  color: var(--text);
+}
+
+.book-word-token {
+  display: inline;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  padding: 1px 2px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.book-word-token:hover {
+  background: var(--primary-soft);
+  color: var(--primary-hover);
+}
+
+.book-word-token.highlighted {
+  background: #ccfbf1;
+  color: #0f766e;
+  border-bottom: 2px solid #14b8a6;
+  font-weight: 600;
+  padding: 1px 4px;
+}
+
+.book-highlights-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.book-nav-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .stepper {
@@ -1806,58 +2095,7 @@ select {
   border-color: var(--primary);
 }
 
-/* ---------- Responsive Design (Mobile & Tablet) ---------- */
-@media (max-width: 960px) {
-  .app-shell {
-    grid-template-columns: 1fr;
-  }
-
-  .sidebar {
-    position: static;
-    max-height: none;
-    border-right: none;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .workspace {
-    padding: 18px 16px 40px;
-  }
-
-  .reading-controls-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-@media (max-width: 640px) {
-  .stepper {
-    grid-template-columns: repeat(5, minmax(96px, 1fr));
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-  }
-
-  .study-card,
-  .reading-article-card {
-    padding: 20px 18px;
-  }
-
-  .word-title {
-    font-size: 1.6rem;
-  }
-
-  .sat-options {
-    grid-template-columns: 1fr;
-  }
-
-  .write-form {
-    flex-direction: column;
-  }
-
-  .difficulty-buttons {
-    grid-template-columns: 1fr;
-  }
-}
-
-/* ---------- Double-Click Word Highlight Popover ---------- */
+/* ---------- Text Selection / Drag Word Highlight Popover & Teal Highlight ---------- */
 .dblclick-highlight-popover {
   position: fixed;
   z-index: 1100;
@@ -1893,4 +2131,56 @@ select {
   border-radius: 4px;
   padding: 1px 4px;
   font-weight: 600;
+}
+
+/* ---------- Responsive Design (Mobile & Tablet) ---------- */
+@media (max-width: 960px) {
+  .app-shell {
+    grid-template-columns: 1fr;
+  }
+
+  .sidebar {
+    position: static;
+    max-height: none;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .workspace {
+    padding: 18px 16px 40px;
+  }
+
+  .reading-controls-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .stepper {
+    grid-template-columns: repeat(5, minmax(96px, 1fr));
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .study-card,
+  .reading-article-card,
+  .subview-card {
+    padding: 20px 18px;
+  }
+
+  .word-title {
+    font-size: 1.6rem;
+  }
+
+  .sat-options {
+    grid-template-columns: 1fr;
+  }
+
+  .write-form {
+    flex-direction: column;
+  }
+
+  .difficulty-buttons {
+    grid-template-columns: 1fr;
+  }
 }
