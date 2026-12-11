@@ -277,8 +277,6 @@ const hamburgerMenuBtn = document.getElementById("hamburgerMenuBtn");
 const closeNavDrawerBtn = document.getElementById("closeNavDrawerBtn");
 const studyFlowContainerEl = document.getElementById("studyFlowContainer");
 const uploadViewEl = document.getElementById("uploadView");
-const uploadViewMountEl = document.getElementById("uploadViewMount");
-const sidebarUploadSectionEl = document.getElementById("sidebarUploadSection");
 const bookReaderViewEl = document.getElementById("bookReaderView");
 const bookUploadBoxEl = document.getElementById("bookUploadBox");
 const bookPdfInputEl = document.getElementById("bookPdfInput");
@@ -563,21 +561,6 @@ function switchWorkspaceView(viewName) {
   document.querySelectorAll(".drawer-nav-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.view === activeView);
   });
-
-  if (activeView === "upload" && uploadViewMountEl && sidebarUploadSectionEl) {
-    if (!uploadViewMountEl.contains(sidebarUploadSectionEl)) {
-      uploadViewMountEl.appendChild(sidebarUploadSectionEl);
-    }
-  } else if (activeView !== "upload" && sidebarUploadSectionEl) {
-    const friendsPanelEl = document.getElementById("friendsPanel");
-    if (
-      friendsPanelEl &&
-      friendsPanelEl.parentNode &&
-      !friendsPanelEl.parentNode.contains(sidebarUploadSectionEl)
-    ) {
-      friendsPanelEl.parentNode.insertBefore(sidebarUploadSectionEl, friendsPanelEl.nextSibling);
-    }
-  }
 
   if (activeView === "reader") {
     refreshStorageEstimateLabel();
@@ -3926,7 +3909,7 @@ async function generateSingleStep4Question(wordObj, mode, level = "easy") {
   const hasProxy = Boolean(AI_PROXY_URL);
   const apiKey = (state.settings.geminiApiKey || "").trim();
   if (!hasProxy && !apiKey) {
-    state.satError = "Configure AI_PROXY_URL or enter a local Gemini API key in Section 5.";
+    state.satError = "Configure AI_PROXY_URL or enter a local Gemini API key in AI Setup.";
     renderStudyStage();
     geminiApiKeyInput?.focus();
     return;
@@ -4114,7 +4097,7 @@ async function callGeminiApi(prompt, { maxOutputTokens = 2048, jsonMode = false 
 
   const apiKey = (state.settings.geminiApiKey || "").trim();
   if (!apiKey) {
-    throw new Error("Configure AI_PROXY_URL or enter a local Gemini API key in Section 5.");
+    throw new Error("Configure AI_PROXY_URL or enter a local Gemini API key in AI Setup.");
   }
 
   let lastError = "Could not reach Gemini API.";
@@ -4149,7 +4132,7 @@ async function callGeminiApi(prompt, { maxOutputTokens = 2048, jsonMode = false 
         const msg = payload?.error?.message || `HTTP ${res.status}`;
         lastError = `${model}: ${msg}`;
         if (res.status === 400 && /api key|invalid/i.test(msg)) {
-          throw new Error("Invalid Gemini API key. Double-check your key in Section 5.");
+          throw new Error("Invalid Gemini API key. Double-check your key in AI Setup.");
         }
         if (res.status === 401 || res.status === 403) {
           throw new Error(`API key rejected (${msg}).`);
@@ -4222,7 +4205,7 @@ async function generateReadingPassage() {
   const hasProxy = Boolean(AI_PROXY_URL);
   const apiKey = (state.settings.geminiApiKey || "").trim();
   if (!hasProxy && !apiKey) {
-    state.readingError = "Configure AI_PROXY_URL or enter a local Gemini API key in Section 5 first.";
+    state.readingError = "Configure AI_PROXY_URL or enter a local Gemini API key in AI Setup first.";
     renderStudyStage();
     geminiApiKeyInput?.focus();
     return;
@@ -4319,7 +4302,7 @@ async function generatePassageComprehensionQuiz() {
   const apiKey = (state.settings.geminiApiKey || "").trim();
   if (!hasProxy && !apiKey) {
     state.quizError =
-      "Configure AI_PROXY_URL or enter a local Gemini API key in Section 5 to generate comprehension questions.";
+      "Configure AI_PROXY_URL or enter a local Gemini API key in AI Setup to generate comprehension questions.";
     renderStudyStage();
     geminiApiKeyInput?.focus();
     return;
@@ -4772,7 +4755,7 @@ function renderStudyStage() {
       studyStageEl.innerHTML = `
         <div class="study-card empty-state">
           <h3>No words selected</h3>
-          <p class="muted-text">Upload a PDF or TXT list on the left (or click "Load Sample SAT File") and tick at least one file to start studying.</p>
+          <p class="muted-text">Open the ☰ menu to upload a word list or load the sample deck, then tick a file to start studying.</p>
         </div>
       `;
     }
@@ -5258,7 +5241,7 @@ function renderStep4(w, todayWords, allCheckedWords) {
       ${
         !hasAiRoute && !hasGeneratedCurrent
           ? `<div class="reading-notice" style="margin-bottom:14px;">
-              <span>Configure <strong>AI_PROXY_URL</strong> or add a local Gemini API key in <strong>Section 5</strong> to generate questions.</span>
+              <span>Configure <strong>AI_PROXY_URL</strong> or add a local Gemini API key in <strong>AI Setup</strong> to generate questions.</span>
               <button id="focusSatKeyBtn" class="btn btn-secondary btn-sm" type="button">Enter API Key</button>
             </div>`
           : ""
@@ -5749,7 +5732,7 @@ function renderStep5(words) {
       ${
         !hasAiRoute
           ? `<div class="reading-notice">
-              <span>Configure <strong>AI_PROXY_URL</strong> or enter a local Gemini API key in <strong>Section 5</strong> to generate passages.</span>
+              <span>Configure <strong>AI_PROXY_URL</strong> or enter a local Gemini API key in <strong>AI Setup</strong> to generate passages.</span>
               <button id="focusApiKeyBtn" class="btn btn-secondary btn-sm" type="button">Enter API Key</button>
             </div>`
           : ""
