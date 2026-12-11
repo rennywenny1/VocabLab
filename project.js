@@ -32,7 +32,7 @@ const firebaseConfig = {
   measurementId: "G-KK71JT869M"
 };
 
-// Optional serverless / backend endpoint so API keys stay off frontend code & GitHub
+// Optional serverless / backend endpoint so API keys do not need to live in frontend code or GitHub
 const AI_PROXY_URL = "";
 
 const app = initializeApp(firebaseConfig);
@@ -220,8 +220,8 @@ function createEmptyDailySession(dateStr = getLocalDateStr(0)) {
     date: dateStr,
     checkedSignature: "",
     randomPicked: true,
-    items: [], // [{ fileId, wordId, source: "mistake" | "due" | "new" }]
-    perFileItems: {}, // { [fileId]: [{ fileId, wordId, source: "mistake" | "due" | "new" }] }
+    items: [],
+    perFileItems: {},
     stepOrders: { 2: [], 3: [], 4: [] },
     readingPassage: null
   };
@@ -250,14 +250,14 @@ let state = {
   isFlipped: false,
   isEnriching: false,
   stopEnrichRequested: false,
-  questionMode: "sat", // "sat" | "default"
-  defaultQuestionLevel: "easy", // "easy" | "medium" | "hard"
-  questionTranslations: {}, // { [cacheKey]: { loading, text, error, visible } }
+  questionMode: "sat",
+  defaultQuestionLevel: "easy",
+  questionTranslations: {},
   isGeneratingSat: false,
   satError: "",
   isGeneratingReading: false,
   readingStatusMsg: "",
-  readingStyle: "scientific", // "beginner" | "intermediate" | "advanced" | "scientific" | "sat"
+  readingStyle: "scientific",
   readingTopic: "",
   readingLangOverride: "auto",
   hideReadingHighlights: false,
@@ -266,8 +266,8 @@ let state = {
   isGeneratingQuiz: false,
   quizError: "",
   readingError: "",
-  writeResults: {}, // { [wordId]: { answered, correct, userInput, showHint } }
-  satResults: {} // { [wordId]: { answered, selected, correct, options } }
+  writeResults: {},
+  satResults: {}
 };
 
 // ---------- DOM Elements ----------
@@ -280,6 +280,7 @@ const uploadViewEl = document.getElementById("uploadView");
 const uploadViewMountEl = document.getElementById("uploadViewMount");
 const sidebarUploadSectionEl = document.getElementById("sidebarUploadSection");
 const bookReaderViewEl = document.getElementById("bookReaderView");
+const bookUploadBoxEl = document.getElementById("bookUploadBox");
 const bookPdfInputEl = document.getElementById("bookPdfInput");
 const bookReaderStatusEl = document.getElementById("bookReaderStatus");
 const bookStorageQuotaTextEl = document.getElementById("bookStorageQuotaText");
@@ -359,7 +360,109 @@ function hideMinWordsPopup() {
   minWordsModalEl?.classList.add("hidden");
 }
 
-// ---------- Hook: Connect Highlighted Words to Vocab Lab Features ----------
+// ---------- Word-Form Matching & Hook (onWordHighlighted) ----------
+function getWordStemRoot(word) {
+  const w = String(word || "").trim().normalize("NFC").toLowerCase();
+  if (w.length <= 4) return w;
+
+  if (/ied$/u.test(w) && w.length > 5) return w.slice(0, -3) + "y";
+  if (/ies$/u.test(w) && w.length > 5) return w.slice(0, -3) + "y";
+  if (/ation$/u.test(w) && w.length > 7) return w.slice(0, -5);
+  if (/itions$/u.test(w) && w.length > 8) return w.slice(0, -6);
+  if (/ition$/u.test(w) && w.length > 7) return w.slice(0, -5);
+  if (/ing$/u.test(w) && w.length > 5) {
+    const base = w.slice(0, -3);
+    if (/([bcdfghjklmnpqrstvwxyz])\1$/u.test(base)) return base.slice(0, -1);
+    return base;
+  }
+  if (/ed$/u.test(w) && w.length > 4) {
+    const base = w.slice(0, -2);
+    if (/([bcdfghjklmnpqrstvwxyz])\1$/u.test(base)) return base.slice(0, -1);
+    return base;
+  }
+  if (/ly$/u.test(w) && w.length > 5) return w.slice(0, -2);
+  if (/s$/u.test(w) && !/ss$/u.test(w) && w.length > 4) return w.slice(0, -1);
+
+  return w;
+}
+
+function buildWordFamilyRegex(word, langCode = "en", globalFlag = true) {
+  const clean = String(word || "").trim().normalize("NFC");
+  const flags = globalFlag ? "giu" : "iu";
+
+  if (!clean) return new RegExp("(?!)", flags);
+  if (langCode === "ko" || langCode === "ja" || langCode === "zh" || langCode !== "en") {
+    return buildWordMatchRegex(clean, langCode, globalFlag);
+  }
+
+  const root = getWordStemRoot(clean);
+  const escapedRoot = escapeRegex(root);
+  const escapedExact = escapeRegex(clean);
+
+  // Matches e.g. elucidate, elucidated, elucidating, elucidates, elucidation, elucidative
+  const familyPattern = `(?:${escapedExact}|${escapedRoot}(?:e|ed|es|ing|ings|ation|ations|ion|ions|ive|ively|al|ally|ant|ance|ent|ence|er|ers|or|ors|y)?)`;
+  return new RegExp(`(?<![\\p{L}\\p{M}])${familyPattern}(?![\\p{L}\\p{M}])`, flags);
+}
+
+function getAllHighlightedRoots() {
+  const entries = [];
+  const seen = new Set();
+
+  const register = (rawWord, fileLang = "en") => {
+    const clean = cleanSelectedTerm(rawWord);
+    if (!clean) return;
+    const lang = resolveWordLang(clean, fileLang);
+    const root = getWordStemRoot(clean);
+    const key = `${lang}::${root}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    entries.push({ word: clean, root, lang });
+  };
+
+  for (const w of highlightedWords) {
+    register(w, resolveWordLang(w, "en"));
+  }
+  for (const f of state.files) {
+    if (!f?.isHighlightsDeck || !Array.isArray(f.words)) continue;
+    for (const w of f.words) {
+      if (w?.word) register(w.word, f.lang || "en");
+    }
+  }
+  return entries;
+}
+
+function isWordCrossPageHighlighted(word) {
+  const clean = cleanSelectedTerm(word);
+  if (!clean) return false;
+  const lang = resolveWordLang(clean, "en");
+  const root = getWordStemRoot(clean);
+  const lower = clean.toLowerCase();
+
+  if (
+    highlightedWords.some(
+      (w) => w.normalize("NFC").toLowerCase() === lower || getWordStemRoot(w) === root
+    )
+  ) {
+    return true;
+  }
+
+  for (const f of state.files) {
+    if (!f?.isHighlightsDeck || !Array.isArray(f.words)) continue;
+    if (
+      f.words.some((w) => {
+        const wLower = String(w?.word || "").normalize("NFC").toLowerCase();
+        return (
+          wLower === lower ||
+          (resolveWordLang(w.word, f.lang || "en") === lang && getWordStemRoot(w.word) === root)
+        );
+      })
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function onWordHighlighted({ word, langCode = "en", pageNumber = null, bookId = null }) {
   const cleanTerm = cleanSelectedTerm(word);
   if (!cleanTerm) return;
@@ -374,7 +477,7 @@ function onWordHighlighted({ word, langCode = "en", pageNumber = null, bookId = 
       pos: "",
       ipa: "",
       definition: bookId
-        ? `Highlighted in book (page ${pageNumber || 1})`
+        ? `Highlighted in book (page ${pageNumber || 1}) — includes word forms`
         : `Highlighted in ${getLangName(resolvedLang)} during study`,
       turkish: "",
       turkishLang: "",
@@ -408,16 +511,26 @@ function onWordHighlighted({ word, langCode = "en", pageNumber = null, bookId = 
 function removeCrossPageHighlight(word) {
   const cleanTerm = cleanSelectedTerm(word);
   if (!cleanTerm) return;
+  const root = getWordStemRoot(cleanTerm);
   const lower = cleanTerm.normalize("NFC").toLowerCase();
-  highlightedWords = highlightedWords.filter((w) => w.normalize("NFC").toLowerCase() !== lower);
+
+  highlightedWords = highlightedWords.filter(
+    (w) => w.normalize("NFC").toLowerCase() !== lower && getWordStemRoot(w) !== root
+  );
 
   for (const f of state.files) {
     if (f?.isHighlightsDeck && Array.isArray(f.words)) {
-      const removedMatch = f.words.find((w) => w.word.normalize("NFC").toLowerCase() === lower);
+      const removedMatch = f.words.find(
+        (w) =>
+          w.word.normalize("NFC").toLowerCase() === lower || getWordStemRoot(w.word) === root
+      );
       if (removedMatch && state.selectedReadingWordId === removedMatch.id) {
         state.selectedReadingWordId = null;
       }
-      f.words = f.words.filter((w) => w.word.normalize("NFC").toLowerCase() !== lower);
+      f.words = f.words.filter(
+        (w) =>
+          w.word.normalize("NFC").toLowerCase() !== lower && getWordStemRoot(w.word) !== root
+      );
     }
   }
 
@@ -429,22 +542,13 @@ function removeCrossPageHighlight(word) {
   }
 }
 
-function isWordCrossPageHighlighted(word) {
-  const lower = String(word || "").trim().normalize("NFC").toLowerCase();
-  if (!lower) return false;
-  if (highlightedWords.some((w) => w.normalize("NFC").toLowerCase() === lower)) return true;
-  for (const f of state.files) {
-    if (!f?.isHighlightsDeck || !Array.isArray(f.words)) continue;
-    if (f.words.some((w) => w.word.normalize("NFC").toLowerCase() === lower)) return true;
-  }
-  return false;
-}
-
 // ---------- Hamburger Drawer & View Navigation ----------
 function setNavDrawerOpen(isOpen) {
   if (!navDrawerEl || !navDrawerBackdropEl || !hamburgerMenuBtn) return;
-  navDrawerEl.classList.toggle("hidden", !isOpen);
-  navDrawerBackdropEl.classList.toggle("hidden", !isOpen);
+  navDrawerEl.classList.toggle("is-open", Boolean(isOpen));
+  navDrawerBackdropEl.classList.toggle("is-open", Boolean(isOpen));
+  navDrawerEl.setAttribute("aria-hidden", String(!isOpen));
+  navDrawerBackdropEl.setAttribute("aria-hidden", String(!isOpen));
   hamburgerMenuBtn.setAttribute("aria-expanded", String(Boolean(isOpen)));
 }
 
@@ -466,7 +570,11 @@ function switchWorkspaceView(viewName) {
     }
   } else if (activeView !== "upload" && sidebarUploadSectionEl) {
     const friendsPanelEl = document.getElementById("friendsPanel");
-    if (friendsPanelEl && friendsPanelEl.nextSibling && !friendsPanelEl.parentNode.contains(sidebarUploadSectionEl)) {
+    if (
+      friendsPanelEl &&
+      friendsPanelEl.parentNode &&
+      !friendsPanelEl.parentNode.contains(sidebarUploadSectionEl)
+    ) {
       friendsPanelEl.parentNode.insertBefore(sidebarUploadSectionEl, friendsPanelEl.nextSibling);
     }
   }
@@ -477,6 +585,79 @@ function switchWorkspaceView(viewName) {
     if (activeBookRecord) {
       renderBookReaderPage();
     }
+  }
+}
+
+function bindDrawerAndReaderEvents() {
+  hamburgerMenuBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const isOpen = navDrawerEl?.classList.contains("is-open");
+    setNavDrawerOpen(!isOpen);
+  });
+
+  closeNavDrawerBtn?.addEventListener("click", () => setNavDrawerOpen(false));
+  navDrawerBackdropEl?.addEventListener("click", () => setNavDrawerOpen(false));
+
+  document.querySelectorAll(".drawer-nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchWorkspaceView(btn.dataset.view);
+    });
+  });
+
+  document.getElementById("backFromUploadBtn")?.addEventListener("click", () => {
+    switchWorkspaceView("study");
+  });
+
+  document.getElementById("backFromReaderBtn")?.addEventListener("click", () => {
+    switchWorkspaceView("study");
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && navDrawerEl?.classList.contains("is-open")) {
+      setNavDrawerOpen(false);
+    }
+  });
+
+  if (bookUploadBoxEl && bookPdfInputEl) {
+    bookUploadBoxEl.addEventListener("click", () => {
+      bookPdfInputEl.value = "";
+      bookPdfInputEl.click();
+    });
+
+    bookUploadBoxEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        bookPdfInputEl.value = "";
+        bookPdfInputEl.click();
+      }
+    });
+
+    bookUploadBoxEl.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      bookUploadBoxEl.style.borderColor = "var(--primary)";
+      bookUploadBoxEl.style.background = "var(--primary-soft)";
+    });
+
+    bookUploadBoxEl.addEventListener("dragleave", () => {
+      bookUploadBoxEl.style.borderColor = "";
+      bookUploadBoxEl.style.background = "";
+    });
+
+    bookUploadBoxEl.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      bookUploadBoxEl.style.borderColor = "";
+      bookUploadBoxEl.style.background = "";
+      const file = e.dataTransfer?.files?.[0];
+      if (file) await handleBookPdfUpload(file);
+    });
+
+    bookPdfInputEl.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (file) {
+        await handleBookPdfUpload(file);
+        bookPdfInputEl.value = "";
+      }
+    });
   }
 }
 
@@ -683,7 +864,43 @@ async function turnBookPage(delta) {
   await renderBookReaderPage();
   setTimeout(() => {
     isPageTurning = false;
-  }, 260);
+  }, 250);
+}
+
+function renderHighlightedBookText(text, langCode = "en") {
+  const safeText = escapeHtml(text);
+  const roots = getAllHighlightedRoots();
+  if (!roots.length) return safeText;
+
+  const spans = [];
+  for (const item of roots) {
+    const regex = buildWordFamilyRegex(item.word, langCode, true);
+    regex.lastIndex = 0;
+    let m;
+    while ((m = regex.exec(safeText)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      const overlaps = spans.some((s) => !(end <= s.start || start >= s.end));
+      if (!overlaps) {
+        spans.push({ start, end, text: m[0], baseWord: item.word });
+      }
+      if (m[0].length === 0) regex.lastIndex++;
+    }
+  }
+
+  spans.sort((a, b) => a.start - b.start);
+
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    out += safeText.slice(cursor, span.start);
+    out += `<button type="button" class="book-word-token highlighted" data-book-word="${escapeHtml(
+      span.baseWord
+    )}">${span.text}</button>`;
+    cursor = span.end;
+  }
+  out += safeText.slice(cursor);
+  return out;
 }
 
 async function renderBookReaderPage() {
@@ -699,17 +916,11 @@ async function renderBookReaderPage() {
     .trim();
 
   const turnClass = pageTurnDirection === "prev" ? "turning-prev" : "turning-next";
-  const tokens = activeBookPageText ? activeBookPageText.split(/\s+/) : [];
+  const pageLang = resolveWordLang(activeBookPageText.slice(0, 120), "en");
 
-  const tokensHtml = tokens
-    .map((tok) => {
-      const cleaned = cleanSelectedTerm(tok);
-      const isHi = cleaned && isWordCrossPageHighlighted(cleaned);
-      return `<button type="button" class="book-word-token${
-        isHi ? " highlighted" : ""
-      }" data-book-word="${escapeHtml(tok)}">${escapeHtml(tok)}</button>`;
-    })
-    .join(" ");
+  const renderedTextHtml = activeBookPageText
+    ? renderHighlightedBookText(activeBookPageText, pageLang)
+    : `<p class="muted-text">No selectable text layer on this page.</p>`;
 
   const activeHighlightsList = highlightedWords.length
     ? highlightedWords
@@ -717,10 +928,10 @@ async function renderBookReaderPage() {
           (w) =>
             `<button type="button" class="usage-chip ok" data-remove-hi-word="${escapeHtml(
               w
-            )}">${escapeHtml(w)} ✕</button>`
+            )}">${escapeHtml(w)} (all forms) ✕</button>`
         )
         .join("")
-    : `<span class="muted-text small-note" style="margin:0;">Click or drag-select any word on this page to highlight it on this page and upcoming pages.</span>`;
+    : `<span class="muted-text small-note" style="margin:0;">Hold and drag (or click) any word on this page to highlight its forms on this page and upcoming pages.</span>`;
 
   bookReaderStageEl.innerHTML = `
     <div class="book-reader-sheet ${turnClass}">
@@ -744,7 +955,7 @@ async function renderBookReaderPage() {
       </div>
 
       <div class="book-text-layer" id="bookExtractedTextLayer">
-        ${tokensHtml || `<p class="muted-text">No selectable text layer on this page.</p>`}
+        ${renderedTextHtml}
       </div>
 
       <div>
@@ -769,6 +980,8 @@ async function renderBookReaderPage() {
 
   bookReaderStageEl.querySelectorAll("[data-book-word]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 1) return;
       const clean = cleanSelectedTerm(btn.dataset.bookWord);
       if (!clean) return;
       if (isWordCrossPageHighlighted(clean)) {
@@ -776,7 +989,7 @@ async function renderBookReaderPage() {
       } else {
         onWordHighlighted({
           word: clean,
-          langCode: resolveWordLang(clean, "en"),
+          langCode: resolveWordLang(clean, pageLang),
           pageNumber: activeBookPage,
           bookId: activeBookRecord.id
         });
@@ -835,9 +1048,13 @@ function getOrCreateHighlightsDeck(langCode) {
 function findWordInHighlightsDeck(term, langCode) {
   const deck = getOrCreateHighlightsDeck(langCode);
   const norm = term.normalize("NFC").toLowerCase();
+  const root = getWordStemRoot(norm);
   return {
     deck,
-    wordObj: (deck.words || []).find((w) => w.word.normalize("NFC").toLowerCase() === norm) || null
+    wordObj:
+      (deck.words || []).find(
+        (w) => w.word.normalize("NFC").toLowerCase() === norm || getWordStemRoot(w.word) === root
+      ) || null
   };
 }
 
@@ -867,7 +1084,7 @@ function toggleHighlightTerm(term, preferredLang = "en") {
 
   if (wordObj || isWordCrossPageHighlighted(cleanTerm)) {
     removeCrossPageHighlight(cleanTerm);
-    setUploadStatus(`Removed "${cleanTerm}" from highlights.`);
+    setUploadStatus(`Removed "${cleanTerm}" and its word forms from highlights.`);
   } else {
     onWordHighlighted({
       word: cleanTerm,
@@ -875,7 +1092,9 @@ function toggleHighlightTerm(term, preferredLang = "en") {
       pageNumber: activeView === "reader" ? activeBookPage : null,
       bookId: activeView === "reader" ? activeBookRecord?.id || null : null
     });
-    setUploadStatus(`Highlighted "${cleanTerm}" → saved to Highlights (${getLangName(langCode)}).`);
+    setUploadStatus(
+      `Highlighted "${cleanTerm}" (and word forms) → saved to Highlights (${getLangName(langCode)}).`
+    );
 
     if (state.currentStep === 5 && state.selectedReadingWordId) {
       const targetLang = state.settings.targetLang || "tr";
@@ -3882,7 +4101,9 @@ async function callGeminiApi(prompt, { maxOutputTokens = 2048, jsonMode = false 
     });
     const payload = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(payload?.error?.message || payload?.error || `AI proxy error (HTTP ${res.status})`);
+      throw new Error(
+        payload?.error?.message || payload?.error || `AI proxy error (HTTP ${res.status})`
+      );
     }
     const text = String(payload?.text || "").trim();
     if (!text) {
