@@ -21,7 +21,7 @@ import {
   updateDoc
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
 
-// ---------- Firebase Initialization ----------
+// ---------- Firebase & Backend Proxy Initialization ----------
 const firebaseConfig = {
   apiKey: "AIzaSyDmCmLkP4pkp-a4IWKiAGuqUwTSCUwHfwc",
   authDomain: "vocablab-465ae.firebaseapp.com",
@@ -31,6 +31,9 @@ const firebaseConfig = {
   appId: "1:26763183132:web:b54bbb8bbb6f5a634d4bd9",
   measurementId: "G-KK71JT869M"
 };
+
+// Optional serverless / backend endpoint so API keys stay off frontend code & GitHub
+const AI_PROXY_URL = "";
 
 const app = initializeApp(firebaseConfig);
 try {
@@ -56,6 +59,24 @@ let sentNudgesToday = new Set();
 let pendingSelectionInfo = null;
 let selectionDebounceId = null;
 
+// Drawer, views & IndexedDB Book Reader state
+let activeView = "study"; // "study" | "upload" | "reader"
+const BOOK_DB_NAME = "vocablab_books_db";
+const BOOK_DB_VERSION = 1;
+const BOOK_STORE_NAME = "books";
+const MAX_BOOK_BYTES = 80 * 1024 * 1024;
+
+let bookDbPromise = null;
+let loadedBooksMeta = [];
+let activeBookRecord = null;
+let activeBookPdfDoc = null;
+let activeBookPage = 1;
+let activeBookTotalPages = 0;
+let activeBookPageText = "";
+let pageTurnDirection = "next";
+let isPageTurning = false;
+let highlightedWords = []; // Lightweight cross-page word list synced with user data
+
 // Configure PDF.js worker
 if (window.pdfjsLib) {
   pdfjsLib.GlobalWorkerOptions.workerSrc =
@@ -72,15 +93,14 @@ const MIN_DAILY_WORDS = 10;
 const MAX_DAILY_REVIEWS = 25;
 
 const GEMINI_FREE_MODELS = [
-  "gemini-3.5-flash-lite",
-  "gemini-3.8-flash",
-  "gemini-3.6-flash",
-  "gemini-4-hydrogen"
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash"
 ];
 
 const GEMINI_TTS_MODELS = [
-  "gemini-3.8-flash-lite-tts",
-  "gemini-3.8-flash-tts"
+  "gemini-2.5-flash-preview-tts",
+  "gemini-2.0-flash"
 ];
 
 let cachedWorkingGeminiModel = null;
@@ -251,6 +271,21 @@ let state = {
 };
 
 // ---------- DOM Elements ----------
+const navDrawerEl = document.getElementById("navDrawer");
+const navDrawerBackdropEl = document.getElementById("navDrawerBackdrop");
+const hamburgerMenuBtn = document.getElementById("hamburgerMenuBtn");
+const closeNavDrawerBtn = document.getElementById("closeNavDrawerBtn");
+const studyFlowContainerEl = document.getElementById("studyFlowContainer");
+const uploadViewEl = document.getElementById("uploadView");
+const uploadViewMountEl = document.getElementById("uploadViewMount");
+const sidebarUploadSectionEl = document.getElementById("sidebarUploadSection");
+const bookReaderViewEl = document.getElementById("bookReaderView");
+const bookPdfInputEl = document.getElementById("bookPdfInput");
+const bookReaderStatusEl = document.getElementById("bookReaderStatus");
+const bookStorageQuotaTextEl = document.getElementById("bookStorageQuotaText");
+const savedBooksBarEl = document.getElementById("savedBooksBar");
+const bookReaderStageEl = document.getElementById("bookReaderStage");
+
 const streakBadgeEl = document.getElementById("streakBadge");
 const streakCountEl = document.getElementById("streakCount");
 
@@ -324,6 +359,438 @@ function hideMinWordsPopup() {
   minWordsModalEl?.classList.add("hidden");
 }
 
+// ---------- Hook: Connect Highlighted Words to Vocab Lab Features ----------
+function onWordHighlighted({ word, langCode = "en", pageNumber = null, bookId = null }) {
+  const cleanTerm = cleanSelectedTerm(word);
+  if (!cleanTerm) return;
+
+  const resolvedLang = resolveWordLang(cleanTerm, langCode);
+  const { deck, wordObj } = findWordInHighlightsDeck(cleanTerm, resolvedLang);
+
+  if (!wordObj) {
+    const newWord = {
+      id: "hl-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
+      word: cleanTerm,
+      pos: "",
+      ipa: "",
+      definition: bookId
+        ? `Highlighted in book (page ${pageNumber || 1})`
+        : `Highlighted in ${getLangName(resolvedLang)} during study`,
+      turkish: "",
+      turkishLang: "",
+      example: "",
+      exampleAiGenerated: false,
+      satPassage: "",
+      satDistractors: [],
+      satAiGenerated: false,
+      defaultQuestions: {}
+    };
+    ensureSrs(newWord);
+    deck.words.push(newWord);
+    if (state.currentStep === 5) {
+      state.selectedReadingWordId = newWord.id;
+    }
+  }
+
+  const lower = cleanTerm.normalize("NFC").toLowerCase();
+  if (!highlightedWords.some((w) => w.normalize("NFC").toLowerCase() === lower)) {
+    highlightedWords.push(cleanTerm);
+  }
+
+  syncDailySession();
+  saveState();
+  renderAll();
+  if (activeView === "reader" && activeBookRecord) {
+    renderBookReaderPage();
+  }
+}
+
+function removeCrossPageHighlight(word) {
+  const cleanTerm = cleanSelectedTerm(word);
+  if (!cleanTerm) return;
+  const lower = cleanTerm.normalize("NFC").toLowerCase();
+  highlightedWords = highlightedWords.filter((w) => w.normalize("NFC").toLowerCase() !== lower);
+
+  for (const f of state.files) {
+    if (f?.isHighlightsDeck && Array.isArray(f.words)) {
+      const removedMatch = f.words.find((w) => w.word.normalize("NFC").toLowerCase() === lower);
+      if (removedMatch && state.selectedReadingWordId === removedMatch.id) {
+        state.selectedReadingWordId = null;
+      }
+      f.words = f.words.filter((w) => w.word.normalize("NFC").toLowerCase() !== lower);
+    }
+  }
+
+  syncDailySession();
+  saveState();
+  renderAll();
+  if (activeView === "reader" && activeBookRecord) {
+    renderBookReaderPage();
+  }
+}
+
+function isWordCrossPageHighlighted(word) {
+  const lower = String(word || "").trim().normalize("NFC").toLowerCase();
+  if (!lower) return false;
+  if (highlightedWords.some((w) => w.normalize("NFC").toLowerCase() === lower)) return true;
+  for (const f of state.files) {
+    if (!f?.isHighlightsDeck || !Array.isArray(f.words)) continue;
+    if (f.words.some((w) => w.word.normalize("NFC").toLowerCase() === lower)) return true;
+  }
+  return false;
+}
+
+// ---------- Hamburger Drawer & View Navigation ----------
+function setNavDrawerOpen(isOpen) {
+  if (!navDrawerEl || !navDrawerBackdropEl || !hamburgerMenuBtn) return;
+  navDrawerEl.classList.toggle("hidden", !isOpen);
+  navDrawerBackdropEl.classList.toggle("hidden", !isOpen);
+  hamburgerMenuBtn.setAttribute("aria-expanded", String(Boolean(isOpen)));
+}
+
+function switchWorkspaceView(viewName) {
+  activeView = ["study", "upload", "reader"].includes(viewName) ? viewName : "study";
+  setNavDrawerOpen(false);
+
+  studyFlowContainerEl?.classList.toggle("hidden", activeView !== "study");
+  uploadViewEl?.classList.toggle("hidden", activeView !== "upload");
+  bookReaderViewEl?.classList.toggle("hidden", activeView !== "reader");
+
+  document.querySelectorAll(".drawer-nav-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.view === activeView);
+  });
+
+  if (activeView === "upload" && uploadViewMountEl && sidebarUploadSectionEl) {
+    if (!uploadViewMountEl.contains(sidebarUploadSectionEl)) {
+      uploadViewMountEl.appendChild(sidebarUploadSectionEl);
+    }
+  } else if (activeView !== "upload" && sidebarUploadSectionEl) {
+    const friendsPanelEl = document.getElementById("friendsPanel");
+    if (friendsPanelEl && friendsPanelEl.nextSibling && !friendsPanelEl.parentNode.contains(sidebarUploadSectionEl)) {
+      friendsPanelEl.parentNode.insertBefore(sidebarUploadSectionEl, friendsPanelEl.nextSibling);
+    }
+  }
+
+  if (activeView === "reader") {
+    refreshStorageEstimateLabel();
+    renderSavedBooksBar();
+    if (activeBookRecord) {
+      renderBookReaderPage();
+    }
+  }
+}
+
+// ---------- IndexedDB & Storage Quota Guard for Book PDFs ----------
+function openBookDb() {
+  if (bookDbPromise) return bookDbPromise;
+  bookDbPromise = new Promise((resolve, reject) => {
+    if (!("indexedDB" in window)) {
+      reject(new Error("IndexedDB is not supported in this browser."));
+      return;
+    }
+    const req = indexedDB.open(BOOK_DB_NAME, BOOK_DB_VERSION);
+    req.onupgradeneeded = () => {
+      const dbInstance = req.result;
+      if (!dbInstance.objectStoreNames.contains(BOOK_STORE_NAME)) {
+        dbInstance.createObjectStore(BOOK_STORE_NAME, { keyPath: "id" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("Failed to open IndexedDB."));
+  });
+  return bookDbPromise;
+}
+
+async function checkStorageAllowance(requiredBytes) {
+  if (requiredBytes > MAX_BOOK_BYTES) {
+    throw new Error("Book PDF exceeds the 80 MB single-file limit.");
+  }
+  if (navigator.storage && typeof navigator.storage.estimate === "function") {
+    const { usage = 0, quota = 0 } = await navigator.storage.estimate();
+    if (quota > 0) {
+      const remaining = quota - usage;
+      if (requiredBytes > remaining * 0.9) {
+        throw new Error(
+          `Not enough local storage space (${Math.round(remaining / 1048576)} MB available).`
+        );
+      }
+    }
+  }
+}
+
+async function refreshStorageEstimateLabel() {
+  if (!bookStorageQuotaTextEl) return;
+  if (navigator.storage && typeof navigator.storage.estimate === "function") {
+    try {
+      const { usage = 0, quota = 0 } = await navigator.storage.estimate();
+      const usedMb = (usage / 1048576).toFixed(1);
+      const quotaMb = quota ? (quota / 1048576).toFixed(0) : "—";
+      bookStorageQuotaTextEl.textContent = `Stored locally in IndexedDB • Device storage used: ${usedMb} MB / ${quotaMb} MB`;
+      return;
+    } catch (_) {}
+  }
+  bookStorageQuotaTextEl.textContent = "PDF books are stored locally in IndexedDB on your device.";
+}
+
+async function listSavedBooksFromDb() {
+  const database = await openBookDb();
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(BOOK_STORE_NAME, "readonly");
+    const store = tx.objectStore(BOOK_STORE_NAME);
+    const req = store.getAll();
+    req.onsuccess = () => {
+      const records = (req.result || []).map(
+        ({ id, title, sizeBytes, currentPage, totalPages, addedAt }) => ({
+          id,
+          title,
+          sizeBytes,
+          currentPage: currentPage || 1,
+          totalPages: totalPages || 0,
+          addedAt
+        })
+      );
+      resolve(records);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function getBookRecordFromDb(bookId) {
+  const database = await openBookDb();
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(BOOK_STORE_NAME, "readonly");
+    const store = tx.objectStore(BOOK_STORE_NAME);
+    const req = store.get(bookId);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveBookRecordToDb(record) {
+  const database = await openBookDb();
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(BOOK_STORE_NAME, "readwrite");
+    const store = tx.objectStore(BOOK_STORE_NAME);
+    const req = store.put(record);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function setBookReaderStatus(msg, isError = false) {
+  if (!bookReaderStatusEl) return;
+  bookReaderStatusEl.style.color = isError ? "var(--danger)" : "var(--primary)";
+  bookReaderStatusEl.textContent = msg;
+}
+
+async function handleBookPdfUpload(file) {
+  if (!file) return;
+  try {
+    setBookReaderStatus(`Checking storage & loading "${file.name}"...`);
+    await checkStorageAllowance(file.size);
+
+    if (!window.pdfjsLib) {
+      throw new Error("PDF.js library is not loaded.");
+    }
+
+    const buffer = await file.arrayBuffer();
+    const pdfDoc = await pdfjsLib.getDocument({ data: buffer.slice(0) }).promise;
+    const bookRecord = {
+      id: "book-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
+      title: file.name.replace(/\.pdf$/i, ""),
+      sizeBytes: file.size,
+      currentPage: 1,
+      totalPages: pdfDoc.numPages || 1,
+      addedAt: new Date().toISOString(),
+      arrayBuffer: buffer
+    };
+
+    await saveBookRecordToDb(bookRecord);
+    loadedBooksMeta = await listSavedBooksFromDb();
+    await refreshStorageEstimateLabel();
+    renderSavedBooksBar();
+    await openBookInReader(bookRecord.id, 1);
+    setBookReaderStatus(`Saved "${bookRecord.title}" (${bookRecord.totalPages} pages) to IndexedDB.`);
+  } catch (err) {
+    console.error("Book upload failed:", err);
+    setBookReaderStatus(err.message || "Could not load PDF book.", true);
+  }
+}
+
+async function openBookInReader(bookId, pageNum = 1) {
+  const record = await getBookRecordFromDb(bookId);
+  if (!record || !record.arrayBuffer) return;
+
+  activeBookRecord = record;
+  activeBookPdfDoc = await pdfjsLib.getDocument({ data: record.arrayBuffer.slice(0) }).promise;
+  activeBookTotalPages = activeBookPdfDoc.numPages || record.totalPages || 1;
+  activeBookPage = Math.max(
+    1,
+    Math.min(activeBookTotalPages, Number(pageNum) || record.currentPage || 1)
+  );
+
+  renderSavedBooksBar();
+  await renderBookReaderPage();
+}
+
+function renderSavedBooksBar() {
+  if (!savedBooksBarEl) return;
+  if (!loadedBooksMeta.length) {
+    savedBooksBarEl.innerHTML = "";
+    return;
+  }
+
+  savedBooksBarEl.innerHTML = loadedBooksMeta
+    .map(
+      (b) => `
+      <button
+        type="button"
+        class="book-chip ${activeBookRecord?.id === b.id ? "active" : ""}"
+        data-open-book-id="${escapeHtml(b.id)}"
+      >
+        <span>${escapeHtml(b.title)}</span>
+        <span class="muted-text">p. ${b.currentPage}/${b.totalPages || "?"}</span>
+      </button>
+    `
+    )
+    .join("");
+
+  savedBooksBarEl.querySelectorAll("[data-open-book-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      openBookInReader(btn.dataset.openBookId);
+    });
+  });
+}
+
+async function turnBookPage(delta) {
+  if (!activeBookPdfDoc || isPageTurning) return;
+  const targetPage = activeBookPage + delta;
+  if (targetPage < 1 || targetPage > activeBookTotalPages) return;
+
+  pageTurnDirection = delta >= 0 ? "next" : "prev";
+  isPageTurning = true;
+  activeBookPage = targetPage;
+
+  if (activeBookRecord) {
+    activeBookRecord.currentPage = activeBookPage;
+    await saveBookRecordToDb(activeBookRecord).catch(() => {});
+    const metaMatch = loadedBooksMeta.find((m) => m.id === activeBookRecord.id);
+    if (metaMatch) metaMatch.currentPage = activeBookPage;
+    renderSavedBooksBar();
+    saveState();
+  }
+
+  await renderBookReaderPage();
+  setTimeout(() => {
+    isPageTurning = false;
+  }, 260);
+}
+
+async function renderBookReaderPage() {
+  if (!bookReaderStageEl || !activeBookPdfDoc || !activeBookRecord) return;
+
+  const page = await activeBookPdfDoc.getPage(activeBookPage);
+  const viewport = page.getViewport({ scale: 1.25 });
+  const textContent = await page.getTextContent();
+  activeBookPageText = textContent.items
+    .map((item) => item.str || "")
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const turnClass = pageTurnDirection === "prev" ? "turning-prev" : "turning-next";
+  const tokens = activeBookPageText ? activeBookPageText.split(/\s+/) : [];
+
+  const tokensHtml = tokens
+    .map((tok) => {
+      const cleaned = cleanSelectedTerm(tok);
+      const isHi = cleaned && isWordCrossPageHighlighted(cleaned);
+      return `<button type="button" class="book-word-token${
+        isHi ? " highlighted" : ""
+      }" data-book-word="${escapeHtml(tok)}">${escapeHtml(tok)}</button>`;
+    })
+    .join(" ");
+
+  const activeHighlightsList = highlightedWords.length
+    ? highlightedWords
+        .map(
+          (w) =>
+            `<button type="button" class="usage-chip ok" data-remove-hi-word="${escapeHtml(
+              w
+            )}">${escapeHtml(w)} ✕</button>`
+        )
+        .join("")
+    : `<span class="muted-text small-note" style="margin:0;">Click or drag-select any word on this page to highlight it on this page and upcoming pages.</span>`;
+
+  bookReaderStageEl.innerHTML = `
+    <div class="book-reader-sheet ${turnClass}">
+      <div class="book-reader-topbar">
+        <div>
+          <strong>${escapeHtml(activeBookRecord.title)}</strong>
+          <span class="schedule-pill" style="margin-left:8px;">Page ${activeBookPage} of ${activeBookTotalPages}</span>
+        </div>
+        <div class="book-nav-row" style="gap:8px;">
+          <button id="prevBookPageBtn" class="btn btn-ghost btn-sm" type="button" ${
+            activeBookPage <= 1 ? "disabled" : ""
+          }>← Previous</button>
+          <button id="nextBookPageBtn" class="btn btn-primary btn-sm" type="button" ${
+            activeBookPage >= activeBookTotalPages ? "disabled" : ""
+          }>Next →</button>
+        </div>
+      </div>
+
+      <div class="book-canvas-wrap">
+        <canvas id="bookPdfCanvas"></canvas>
+      </div>
+
+      <div class="book-text-layer" id="bookExtractedTextLayer">
+        ${tokensHtml || `<p class="muted-text">No selectable text layer on this page.</p>`}
+      </div>
+
+      <div>
+        <div class="section-label">Cross-Page Highlighted Words (${highlightedWords.length})</div>
+        <div class="book-highlights-strip">${activeHighlightsList}</div>
+      </div>
+    </div>
+  `;
+
+  const canvas = document.getElementById("bookPdfCanvas");
+  if (canvas) {
+    canvas.width = viewport.width;
+    canvas.height = viewport.height;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      await page.render({ canvasContext: ctx, viewport }).promise;
+    }
+  }
+
+  document.getElementById("prevBookPageBtn")?.addEventListener("click", () => turnBookPage(-1));
+  document.getElementById("nextBookPageBtn")?.addEventListener("click", () => turnBookPage(1));
+
+  bookReaderStageEl.querySelectorAll("[data-book-word]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const clean = cleanSelectedTerm(btn.dataset.bookWord);
+      if (!clean) return;
+      if (isWordCrossPageHighlighted(clean)) {
+        removeCrossPageHighlight(clean);
+      } else {
+        onWordHighlighted({
+          word: clean,
+          langCode: resolveWordLang(clean, "en"),
+          pageNumber: activeBookPage,
+          bookId: activeBookRecord.id
+        });
+      }
+    });
+  });
+
+  bookReaderStageEl.querySelectorAll("[data-remove-hi-word]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      removeCrossPageHighlight(btn.dataset.removeHiWord);
+    });
+  });
+}
+
 // ---------- Text-Selection / Drag Highlighting & Language Highlights Decks ----------
 function hideSelectionPopover() {
   pendingSelectionInfo = null;
@@ -376,6 +843,9 @@ function findWordInHighlightsDeck(term, langCode) {
 
 function getAllHighlightedTermsLower() {
   const set = new Set();
+  for (const w of highlightedWords) {
+    if (w) set.add(String(w).normalize("NFC").toLowerCase());
+  }
   for (const f of state.files) {
     if (!f?.isHighlightsDeck || !Array.isArray(f.words)) continue;
     for (const w of f.words) {
@@ -390,50 +860,36 @@ function toggleHighlightTerm(term, preferredLang = "en") {
   if (!cleanTerm) return;
 
   const langCode = resolveWordLang(cleanTerm, preferredLang);
-  const { deck, wordObj } = findWordInHighlightsDeck(cleanTerm, langCode);
-
-  if (wordObj) {
-    deck.words = deck.words.filter((w) => w.id !== wordObj.id);
-    if (state.selectedReadingWordId === wordObj.id) {
-      state.selectedReadingWordId = null;
-    }
-    setUploadStatus(`Removed "${cleanTerm}" from ${deck.name}.`);
-  } else {
-    const newWord = {
-      id: "hl-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
-      word: cleanTerm,
-      pos: "",
-      ipa: "",
-      definition: `Highlighted in ${getLangName(langCode)} during study`,
-      turkish: "",
-      turkishLang: "",
-      example: "",
-      exampleAiGenerated: false,
-      satPassage: "",
-      satDistractors: [],
-      satAiGenerated: false,
-      defaultQuestions: {}
-    };
-    ensureSrs(newWord);
-    deck.words.push(newWord);
-    if (state.currentStep === 5) {
-      state.selectedReadingWordId = newWord.id;
-    }
-    setUploadStatus(`Highlighted "${cleanTerm}" → saved to ${deck.name}.`);
-  }
+  const { wordObj } = findWordInHighlightsDeck(cleanTerm, langCode);
 
   hideSelectionPopover();
   window.getSelection()?.removeAllRanges();
-  syncDailySession();
-  renderAll();
 
-  if (state.currentStep === 5 && state.selectedReadingWordId) {
-    const targetLang = state.settings.targetLang || "tr";
-    const savedObj = state.files
-      .flatMap((f) => (f.words || []).map((w) => ({ ...w, fileId: f.id, fileLang: f.lang || "en" })))
-      .find((w) => w.id === state.selectedReadingWordId);
-    if (savedObj && (!savedObj.turkish || (savedObj.turkishLang && savedObj.turkishLang !== targetLang))) {
-      fetchLookupWordTranslation(savedObj);
+  if (wordObj || isWordCrossPageHighlighted(cleanTerm)) {
+    removeCrossPageHighlight(cleanTerm);
+    setUploadStatus(`Removed "${cleanTerm}" from highlights.`);
+  } else {
+    onWordHighlighted({
+      word: cleanTerm,
+      langCode,
+      pageNumber: activeView === "reader" ? activeBookPage : null,
+      bookId: activeView === "reader" ? activeBookRecord?.id || null : null
+    });
+    setUploadStatus(`Highlighted "${cleanTerm}" → saved to Highlights (${getLangName(langCode)}).`);
+
+    if (state.currentStep === 5 && state.selectedReadingWordId) {
+      const targetLang = state.settings.targetLang || "tr";
+      const savedObj = state.files
+        .flatMap((f) =>
+          (f.words || []).map((w) => ({ ...w, fileId: f.id, fileLang: f.lang || "en" }))
+        )
+        .find((w) => w.id === state.selectedReadingWordId);
+      if (
+        savedObj &&
+        (!savedObj.turkish || (savedObj.turkishLang && savedObj.turkishLang !== targetLang))
+      ) {
+        fetchLookupWordTranslation(savedObj);
+      }
     }
   }
 }
@@ -451,9 +907,12 @@ function evaluateCurrentTextSelection() {
       ? range.commonAncestorContainer
       : range.commonAncestorContainer.parentElement;
 
+  const allowedContainer =
+    studyStageEl?.contains(containerEl) || bookReaderStageEl?.contains(containerEl);
+
   if (
     !containerEl ||
-    !studyStageEl?.contains(containerEl) ||
+    !allowedContainer ||
     containerEl.closest("button, input, textarea, select, #dblclickHighlightPopover")
   ) {
     hideSelectionPopover();
@@ -482,14 +941,16 @@ function evaluateCurrentTextSelection() {
   pendingSelectionInfo = {
     term: cleaned,
     langCode,
-    alreadySaved: Boolean(alreadySaved)
+    alreadySaved: Boolean(alreadySaved) || isWordCrossPageHighlighted(cleaned)
   };
 
   if (!dblclickPopoverEl || !dblclickWordPreviewEl || !dblclickHighlightBtn) return;
 
   dblclickWordPreviewEl.textContent = cleaned;
-  dblclickHighlightBtn.textContent = alreadySaved ? "Remove Highlight" : "Highlight";
-  dblclickHighlightBtn.className = alreadySaved
+  dblclickHighlightBtn.textContent = pendingSelectionInfo.alreadySaved
+    ? "Remove Highlight"
+    : "Highlight";
+  dblclickHighlightBtn.className = pendingSelectionInfo.alreadySaved
     ? "btn btn-ghost btn-sm"
     : "btn btn-primary btn-sm";
 
@@ -709,7 +1170,7 @@ function stopSocialLoops() {
 
 function isFriendOnline(profile) {
   if (!profile?.isOnline || !profile?.lastSeen) return false;
-  return Date.now() - Number(profile.lastSeen) <= 150000; // 2.5 minutes
+  return Date.now() - Number(profile.lastSeen) <= 150000;
 }
 
 async function loadFriendsAndStreaks() {
@@ -1006,7 +1467,7 @@ function renderFriendsUI() {
   });
 }
 
-// ---------- Auth & Firestore Sync ----------
+// ---------- Auth & Lightweight Cloud Sync ----------
 function setAuthStatus(msg, isError = false) {
   if (!authStatusEl) return;
   authStatusEl.style.color = isError ? "var(--danger)" : "var(--primary)";
@@ -1022,6 +1483,11 @@ function setApiKeyStatus(msg, isError = false) {
 function createDefaultUserData() {
   return {
     files: [],
+    highlightedWords: [],
+    readerState: {
+      bookId: null,
+      page: 1
+    },
     settings: {
       dailyLimit: 15,
       targetLang: "tr",
@@ -1084,6 +1550,11 @@ function clearLocalWorkspace() {
   friendProfilesCache = [];
   activeNudges = [];
   sentNudgesToday.clear();
+  highlightedWords = [];
+  activeBookRecord = null;
+  activeBookPdfDoc = null;
+  activeBookPage = 1;
+  activeBookTotalPages = 0;
 
   state.files = [];
   state.settings = {
@@ -1119,6 +1590,7 @@ function clearLocalWorkspace() {
   stepTabs.forEach((tab) => {
     tab.classList.toggle("active", Number(tab.dataset.step) === 1);
   });
+  switchWorkspaceView("study");
   renderAll();
 }
 
@@ -1135,6 +1607,7 @@ async function signOutUser() {
   }
 }
 
+// Sync only lightweight text metadata to Firestore (large PDF binaries stay in IndexedDB)
 async function saveUserData(uid) {
   if (!uid || isSyncingFromCloud) return;
   normalizeStreak();
@@ -1147,6 +1620,11 @@ async function saveUserData(uid) {
         displayName: currentUser?.displayName || currentUser?.email?.split("@")[0] || "Learner",
         friendCode: state.friendCode || "",
         files: state.files,
+        highlightedWords,
+        readerState: {
+          bookId: activeBookRecord?.id || null,
+          page: activeBookPage || 1
+        },
         settings: state.settings,
         streak: state.streak,
         currentStreak: state.streak.currentStreak || 0,
@@ -1250,6 +1728,10 @@ onAuthStateChanged(auth, async (user) => {
       if (!f.lang) f.lang = "en";
       if (Array.isArray(f.words)) f.words.forEach(ensureSrs);
     });
+
+    if (Array.isArray(cloudData.highlightedWords)) {
+      highlightedWords = cloudData.highlightedWords.filter(Boolean);
+    }
 
     const cloudSettings = cloudData.settings || {};
     const parsedCloudLimit = Number(cloudSettings.dailyLimit);
@@ -1489,7 +1971,6 @@ function playAudioUrl(url, onFallback) {
   }
 }
 
-// Single-word pronunciation: kept unchanged
 function speakWord(wordText, fileLang = "en") {
   const cleanText = String(wordText || "").trim();
   if (!cleanText) return;
@@ -1580,7 +2061,6 @@ async function synthesizeGeminiSentenceAudio(sentenceText, langCode, apiKey) {
   return null;
 }
 
-// Sentence pronunciation: uses Gemini TTS when API key is available, cached in memory, with browser fallback
 async function speakSentence(sentenceText, fileLang = "en", buttonEl = null) {
   const cleanText = String(sentenceText || "").trim();
   if (!cleanText) return;
@@ -1638,7 +2118,7 @@ function ensureSrs(word) {
     word.srs = {
       dueDate: null,
       lastStudiedDate: null,
-      difficulty: null, // "easy" | "medium" | "hard" | null
+      difficulty: null,
       reviewCount: 0,
       mistakeOnDate: null,
       isMistakeReview: false,
@@ -1666,17 +2146,16 @@ function computeSpacedDays(difficulty, reviewCount = 0) {
 
   if (difficulty === "medium") {
     const base = safeReviews >= 2 ? 4 : DIFFICULTY_DAYS.medium;
-    const jitter = Math.floor(Math.random() * 3) - 1; // -1, 0, +1
+    const jitter = Math.floor(Math.random() * 3) - 1;
     return Math.max(2, base + jitter);
   }
 
-  // "easy" (or default when unrated)
   let base = DIFFICULTY_DAYS.easy;
   if (safeReviews >= 3) base = 18;
   else if (safeReviews === 2) base = 10;
   else if (safeReviews === 1) base = 7;
 
-  const jitter = Math.floor(Math.random() * 3) - 1; // -1, 0, +1 spreads pile-ups
+  const jitter = Math.floor(Math.random() * 3) - 1;
   return Math.max(4, base + jitter);
 }
 
@@ -1759,20 +2238,39 @@ function init() {
         stepOrders: savedSession.stepOrders || { 2: [], 3: [], 4: [] },
         readingPassage: savedSession.readingPassage || null
       };
+      if (Array.isArray(savedSession.highlightedWords)) {
+        highlightedWords = savedSession.highlightedWords.filter(Boolean);
+      }
     }
   } catch (e) {}
 
   syncSettingsInputs();
   bindEvents();
+  bindDrawerAndReaderEvents();
   syncDailySession();
   renderAll();
+
+  listSavedBooksFromDb()
+    .then(async (books) => {
+      loadedBooksMeta = books;
+      if (books.length && !activeBookRecord) {
+        await openBookInReader(books[0].id, books[0].currentPage || 1);
+      }
+    })
+    .catch(() => {});
 }
 
 function saveState() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state.files));
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings));
-    localStorage.setItem(SESSION_KEY, JSON.stringify(state.dailySession));
+    localStorage.setItem(
+      SESSION_KEY,
+      JSON.stringify({
+        ...state.dailySession,
+        highlightedWords
+      })
+    );
     localStorage.setItem(STREAK_KEY, JSON.stringify(state.streak));
   } catch (err) {
     console.warn("Could not save to localStorage:", err);
@@ -1872,7 +2370,6 @@ function buildPerFileDailySet(file, existingFileItems = [], limit = MIN_DAILY_WO
   ).length;
   const remainingReviewCap = Math.max(0, MAX_DAILY_REVIEWS - existingReviewCount);
 
-  // Older overdue words go first so overdue backlogs clear smoothly
   normalDue.sort((a, b) => {
     const wa = file.words.find((x) => x.id === a.wordId);
     const wb = file.words.find((x) => x.id === b.wordId);
@@ -1889,7 +2386,6 @@ function buildPerFileDailySet(file, existingFileItems = [], limit = MIN_DAILY_WO
   const pickedNew = shuffleArray(newCandidates).slice(0, remainingNewSlots);
   const newlyAdded = [...dueToAdd, ...pickedNew];
 
-  // Keep existing words in their exact order and append any new additions at the end
   return [...kept, ...newlyAdded];
 }
 
@@ -2064,7 +2560,6 @@ function bindEvents() {
     if (e.target === minWordsModalEl) hideMinWordsPopup();
   });
 
-  // Hold & drag text selection highlight popover
   dblclickHighlightBtn?.addEventListener("click", () => {
     if (!pendingSelectionInfo) return;
     toggleHighlightTerm(pendingSelectionInfo.term, pendingSelectionInfo.langCode);
@@ -2111,6 +2606,7 @@ function bindEvents() {
 
   nudgeStartBtn?.addEventListener("click", () => {
     markActiveNudgesSeen();
+    switchWorkspaceView("study");
     switchStep(3);
   });
 
@@ -2253,6 +2749,7 @@ function bindEvents() {
 
   stepTabs.forEach((tab) => {
     tab.addEventListener("click", () => {
+      switchWorkspaceView("study");
       switchStep(Number(tab.dataset.step));
     });
   });
@@ -2271,6 +2768,12 @@ function bindEvents() {
 
     const tag = document.activeElement?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+    if (activeView === "reader" && activeBookPdfDoc) {
+      if (e.key === "ArrowRight") turnBookPage(1);
+      else if (e.key === "ArrowLeft") turnBookPage(-1);
+      return;
+    }
 
     if (state.currentStep === 2 && e.code === "Space") {
       e.preventDefault();
@@ -2546,7 +3049,9 @@ async function extractWordsFromPDF(file) {
   for (let i = 0; i < allVisualLines.length; i++) {
     const chunks = allVisualLines[i].chunks;
     const wordsChunk = chunks.find((c) => /^words?:?$/i.test(c.text.trim()));
-    const meaningsChunk = chunks.find((c) => /^(?:meanings?|definitions?|translations?):?$/i.test(c.text.trim()));
+    const meaningsChunk = chunks.find((c) =>
+      /^(?:meanings?|definitions?|translations?):?$/i.test(c.text.trim())
+    );
 
     if (wordsChunk && meaningsChunk && meaningsChunk.x > wordsChunk.x) {
       headerLineIndex = i;
@@ -2731,7 +3236,10 @@ function finalizeParsedEntries(rawEntries) {
 }
 
 function splitWordAndPos(rawWord) {
-  const cleaned = rawWord.replace(/^(?:\d+[\.\)]\s*|[•\-*]\s*)/, "").replace(/\s+/g, " ").trim();
+  const cleaned = rawWord
+    .replace(/^(?:\d+[\.\)]\s*|[•\-*]\s*)/, "")
+    .replace(/\s+/g, " ")
+    .trim();
   const match = cleaned.match(/^(.*?)\s*\(([\p{L}.,\/\s]{1,12})\)\s*$/u);
   if (match && match[1].trim()) {
     return {
@@ -2790,8 +3298,9 @@ async function fetchGoogleTranslate(word, pos = "", sourceLang = "auto", targetL
   const effectiveTl = sl === tl ? (tl === "en" ? "tr" : "en") : tl;
 
   const url =
-    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(effectiveTl)}&dt=t&dt=bd&dt=rm&q=` +
-    encodeURIComponent(word);
+    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
+      sl
+    )}&tl=${encodeURIComponent(effectiveTl)}&dt=t&dt=bd&dt=rm&q=` + encodeURIComponent(word);
 
   const res = await fetch(url);
   if (!res.ok) {
@@ -2805,7 +3314,9 @@ async function fetchGoogleTranslate(word, pos = "", sourceLang = "auto", targetL
   let romanization = "";
 
   if (Array.isArray(data[0])) {
-    const rmSeg = data[0].find((seg) => Array.isArray(seg) && typeof seg[3] === "string" && seg[3].trim());
+    const rmSeg = data[0].find(
+      (seg) => Array.isArray(seg) && typeof seg[3] === "string" && seg[3].trim()
+    );
     if (rmSeg) {
       romanization = rmSeg[3].trim();
     }
@@ -2837,8 +3348,9 @@ async function translateSentence(sentence, sourceLang = "auto", targetLang = "tr
   const sl = sourceLang && sourceLang !== "auto" ? sourceLang : "auto";
   const tl = targetLang || "tr";
   const url =
-    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t&q=` +
-    encodeURIComponent(sentence);
+    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
+      sl
+    )}&tl=${encodeURIComponent(tl)}&dt=t&q=` + encodeURIComponent(sentence);
 
   const res = await fetch(url);
   if (!res.ok) {
@@ -2942,13 +3454,13 @@ WORDS:
 ${list}`;
 }
 
-async function generateExamplesBatch(targetEntries, apiKey) {
+async function generateExamplesBatch(targetEntries) {
   const BATCH_SIZE = 10;
   for (let i = 0; i < targetEntries.length; i += BATCH_SIZE) {
     if (state.stopEnrichRequested) break;
     const chunk = targetEntries.slice(i, i + BATCH_SIZE);
     const prompt = buildExamplesBatchPrompt(chunk);
-    const { text } = await callGeminiApi(prompt, apiKey, {
+    const { text } = await callGeminiApi(prompt, {
       maxOutputTokens: 1024,
       jsonMode: true
     });
@@ -2977,10 +3489,7 @@ async function enrichSelectedWords({ singleTarget = null } = {}) {
     for (const item of state.dailySession.items || []) {
       const file = state.files.find((f) => f.id === item.fileId);
       const ref = file?.words.find((w) => w.id === item.wordId);
-      if (
-        ref &&
-        (!ref.ipa || !ref.turkish || isPlaceholderExample(ref.word, ref.example))
-      ) {
+      if (ref && (!ref.ipa || !ref.turkish || isPlaceholderExample(ref.word, ref.example))) {
         targets.push({ ref, fileLang: file.lang || "en" });
       }
     }
@@ -2998,14 +3507,14 @@ async function enrichSelectedWords({ singleTarget = null } = {}) {
   try {
     await enrichWithTranslateAndDictionary(targets);
 
-    const apiKey = (state.settings.geminiApiKey || "").trim();
-    if (apiKey && !state.stopEnrichRequested) {
+    const hasAiRoute = Boolean(AI_PROXY_URL || (state.settings.geminiApiKey || "").trim());
+    if (hasAiRoute && !state.stopEnrichRequested) {
       const needExamples = targets.filter(
         (t) => !t.ref.exampleAiGenerated && isPlaceholderExample(t.ref.word, t.ref.example)
       );
       if (needExamples.length) {
         setStatus(`Generating example sentences (${needExamples.length} word(s))...`);
-        await generateExamplesBatch(needExamples, apiKey);
+        await generateExamplesBatch(needExamples);
       }
     }
 
@@ -3027,10 +3536,8 @@ async function enrichSelectedWords({ singleTarget = null } = {}) {
   }
 }
 
-// Parallel enrichment (5 words at a time)
 async function enrichSingleWordLookup({ ref: w, fileLang }, targetLang) {
   const wordLang = resolveWordLang(w.word, fileLang);
-
   const tasks = [];
 
   if (!w.turkish || (!w.ipa && wordLang !== "en")) {
@@ -3197,9 +3704,10 @@ function extractJsonObject(rawText) {
 }
 
 async function generateSingleStep4Question(wordObj, mode, level = "easy") {
+  const hasProxy = Boolean(AI_PROXY_URL);
   const apiKey = (state.settings.geminiApiKey || "").trim();
-  if (!apiKey) {
-    state.satError = "Add your free Gemini API key in Section 5 of the sidebar to generate questions.";
+  if (!hasProxy && !apiKey) {
+    state.satError = "Configure AI_PROXY_URL or enter a local Gemini API key in Section 5.";
     renderStudyStage();
     geminiApiKeyInput?.focus();
     return;
@@ -3221,7 +3729,7 @@ async function generateSingleStep4Question(wordObj, mode, level = "easy") {
         ? buildSingleSatPrompt(ref)
         : buildSingleDefaultQuestionPrompt(ref, langName, level);
 
-    const { text } = await callGeminiApi(prompt, apiKey, {
+    const { text } = await callGeminiApi(prompt, {
       maxOutputTokens: 450,
       jsonMode: true
     });
@@ -3263,7 +3771,7 @@ async function generateSingleStep4Question(wordObj, mode, level = "easy") {
   }
 }
 
-// ---------- Step 5: Level-Scaled Reading Passage Generator (Append-Only Expansion) ----------
+// ---------- Step 5: Level-Scaled Reading Passage & Comprehension Quiz ----------
 function buildReadingPrompt(words, preset, topic, langCode) {
   const langName = getLangName(langCode);
   const wordLines = words
@@ -3364,8 +3872,30 @@ PASSAGE TEXT:
 ${fullPassageText}`;
 }
 
-// Smart Gemini API caller with working-model cache + optional JSON mode
-async function callGeminiApi(prompt, apiKey, { maxOutputTokens = 2048, jsonMode = false } = {}) {
+// Routes through AI_PROXY_URL when configured, or falls back to local Gemini API key
+async function callGeminiApi(prompt, { maxOutputTokens = 2048, jsonMode = false } = {}) {
+  if (AI_PROXY_URL) {
+    const res = await fetch(AI_PROXY_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt, maxOutputTokens, jsonMode })
+    });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(payload?.error?.message || payload?.error || `AI proxy error (HTTP ${res.status})`);
+    }
+    const text = String(payload?.text || "").trim();
+    if (!text) {
+      throw new Error("AI proxy returned an empty response.");
+    }
+    return { text, model: payload?.model || "backend-proxy" };
+  }
+
+  const apiKey = (state.settings.geminiApiKey || "").trim();
+  if (!apiKey) {
+    throw new Error("Configure AI_PROXY_URL or enter a local Gemini API key in Section 5.");
+  }
+
   let lastError = "Could not reach Gemini API.";
 
   const modelsToTry = cachedWorkingGeminiModel
@@ -3468,9 +3998,10 @@ function countPassageWords(paragraphs, langCode = "en") {
 }
 
 async function generateReadingPassage() {
+  const hasProxy = Boolean(AI_PROXY_URL);
   const apiKey = (state.settings.geminiApiKey || "").trim();
-  if (!apiKey) {
-    state.readingError = "Add your free Gemini API key in Section 5 of the sidebar first.";
+  if (!hasProxy && !apiKey) {
+    state.readingError = "Configure AI_PROXY_URL or enter a local Gemini API key in Section 5 first.";
     renderStudyStage();
     geminiApiKeyInput?.focus();
     return;
@@ -3496,8 +4027,9 @@ async function generateReadingPassage() {
 
   try {
     const prompt = buildReadingPrompt(words, preset, state.readingTopic.trim(), langCode);
-    const initialTokens = preset.id === "beginner" ? 1100 : preset.id === "intermediate" ? 1800 : 2500;
-    let { text, model } = await callGeminiApi(prompt, apiKey, { maxOutputTokens: initialTokens });
+    const initialTokens =
+      preset.id === "beginner" ? 1100 : preset.id === "intermediate" ? 1800 : 2500;
+    let { text, model } = await callGeminiApi(prompt, { maxOutputTokens: initialTokens });
     let { title, paragraphs } = parseGeneratedReading(text, preset.fallbackTitle);
 
     if (!paragraphs.length) {
@@ -3523,7 +4055,7 @@ async function generateReadingPassage() {
         preset
       );
       const contTokens = preset.id === "beginner" ? 500 : 900;
-      const cont = await callGeminiApi(contPrompt, apiKey, { maxOutputTokens: contTokens });
+      const cont = await callGeminiApi(contPrompt, { maxOutputTokens: contTokens });
       const parsedCont = parseGeneratedReading(cont.text, "");
       if (parsedCont.paragraphs.length) {
         paragraphs = [...paragraphs, ...parsedCont.paragraphs];
@@ -3562,9 +4094,11 @@ async function generatePassageComprehensionQuiz() {
   const passage = state.dailySession.readingPassage;
   if (!passage || !Array.isArray(passage.paragraphs) || !passage.paragraphs.length) return;
 
+  const hasProxy = Boolean(AI_PROXY_URL);
   const apiKey = (state.settings.geminiApiKey || "").trim();
-  if (!apiKey) {
-    state.quizError = "Add your free Gemini API key in Section 5 of the sidebar to generate comprehension questions.";
+  if (!hasProxy && !apiKey) {
+    state.quizError =
+      "Configure AI_PROXY_URL or enter a local Gemini API key in Section 5 to generate comprehension questions.";
     renderStudyStage();
     geminiApiKeyInput?.focus();
     return;
@@ -3578,7 +4112,7 @@ async function generatePassageComprehensionQuiz() {
 
   try {
     const prompt = buildPassageComprehensionPrompt(passage, preset);
-    const { text } = await callGeminiApi(prompt, apiKey, {
+    const { text } = await callGeminiApi(prompt, {
       maxOutputTokens: 1400,
       jsonMode: true
     });
@@ -4357,7 +4891,7 @@ function renderStep3(w, total) {
   bindNavButtons();
 }
 
-// STEP 4: Questions (Fast One-at-a-Time Generation, SAT Style & Default Modes + Translate & Speak Buttons)
+// STEP 4: Questions
 function renderStep4(w, todayWords, allCheckedWords) {
   const wordLang = resolveWordLang(w.word, w.fileLang);
   const isEnglish = wordLang === "en";
@@ -4416,7 +4950,7 @@ function renderStep4(w, todayWords, allCheckedWords) {
   }
 
   const ss = state.satResults[w.id];
-  const hasKey = Boolean((state.settings.geminiApiKey || "").trim());
+  const hasAiRoute = Boolean(AI_PROXY_URL || (state.settings.geminiApiKey || "").trim());
   const normalizedTargetLabel = normalizeChoiceCasing(w.word);
 
   const displayBlank = ss.answered
@@ -4501,11 +5035,9 @@ function renderStep4(w, todayWords, allCheckedWords) {
       </div>
 
       ${
-        !hasKey && !hasGeneratedCurrent
+        !hasAiRoute && !hasGeneratedCurrent
           ? `<div class="reading-notice" style="margin-bottom:14px;">
-              <span>Add your free Gemini API key in <strong>Section 5</strong> to generate ${
-                effectiveMode === "sat" ? "authentic SAT-style passages" : `${levelCap.toLowerCase()} level sentences`
-              }.</span>
+              <span>Configure <strong>AI_PROXY_URL</strong> or add a local Gemini API key in <strong>Section 5</strong> to generate questions.</span>
               <button id="focusSatKeyBtn" class="btn btn-secondary btn-sm" type="button">Enter API Key</button>
             </div>`
           : ""
@@ -4565,7 +5097,8 @@ function renderStep4(w, todayWords, allCheckedWords) {
           .map((opt, idx) => {
             let cls = "sat-option-btn";
             if (ss.answered) {
-              if (opt.normalize("NFC").toLowerCase() === w.word.normalize("NFC").toLowerCase()) cls += " correct";
+              if (opt.normalize("NFC").toLowerCase() === w.word.normalize("NFC").toLowerCase())
+                cls += " correct";
               else if (opt === ss.selected) cls += " wrong";
             }
             return `
@@ -4734,7 +5267,9 @@ function renderPassageQuizCard(passage) {
       const isRight = hasAnswered && chosenIdx === q.correctIndex;
 
       return `
-        <div class="card-section" style="padding-top:14px;border-top:${qIdx === 0 ? "none" : "1px solid var(--border)"};">
+        <div class="card-section" style="padding-top:14px;border-top:${
+          qIdx === 0 ? "none" : "1px solid var(--border)"
+        };">
           <p class="sat-prompt" style="margin-bottom:10px;color:var(--text);">
             ${qIdx + 1}. ${escapeHtml(q.question)}
           </p>
@@ -4764,8 +5299,18 @@ function renderPassageQuizCard(passage) {
           ${
             hasAnswered
               ? `<div class="write-feedback ${isRight ? "feedback-correct" : "feedback-wrong"}" style="margin-top:10px;">
-                  ${isRight ? "Correct!" : `Incorrect — right answer: ${escapeHtml(q.options[q.correctIndex] || "")}.`}
-                  ${q.explanation ? ` <span style="display:block;margin-top:4px;font-size:0.86rem;">${escapeHtml(q.explanation)}</span>` : ""}
+                  ${
+                    isRight
+                      ? "Correct!"
+                      : `Incorrect — right answer: ${escapeHtml(q.options[q.correctIndex] || "")}.`
+                  }
+                  ${
+                    q.explanation
+                      ? ` <span style="display:block;margin-top:4px;font-size:0.86rem;">${escapeHtml(
+                          q.explanation
+                        )}</span>`
+                      : ""
+                  }
                 </div>`
               : ""
           }
@@ -4811,7 +5356,9 @@ function renderPassageQuizCard(passage) {
         questions.length
           ? questionsHtml
           : `<p class="muted-text" style="margin:0;">
-              Click <strong>Generate Questions</strong> to create ${escapeHtml(preset.badge.toLowerCase())} multiple-choice questions about this passage.
+              Click <strong>Generate Questions</strong> to create ${escapeHtml(
+                preset.badge.toLowerCase()
+              )} multiple-choice questions about this passage.
             </p>`
       }
     </article>
@@ -4821,9 +5368,11 @@ function renderPassageQuizCard(passage) {
 // STEP 5: Level-Scaled AI Reading Passage
 function renderStep5(words) {
   const passage = state.dailySession.readingPassage;
-  const hasKey = Boolean((state.settings.geminiApiKey || "").trim());
+  const hasAiRoute = Boolean(AI_PROXY_URL || (state.settings.geminiApiKey || "").trim());
   const currentSig = getDailyWordIdsSignature();
-  const isStale = Boolean(passage && passage.wordIdsSignature && passage.wordIdsSignature !== currentSig);
+  const isStale = Boolean(
+    passage && passage.wordIdsSignature && passage.wordIdsSignature !== currentSig
+  );
   const dominantLang = getDominantActiveLanguage(words);
   const effectiveLang =
     state.readingLangOverride && state.readingLangOverride !== "auto"
@@ -4877,7 +5426,13 @@ function renderStep5(words) {
           <div class="lookup-word-group">
             <span class="lookup-word">${escapeHtml(selectedWord.word)}</span>
             ${selectedWord.pos ? `<span class="pos-pill">(${escapeHtml(selectedWord.pos)})</span>` : ""}
-            ${selectedWord.ipa ? `<span class="muted-text" style="font-size:0.86rem;">${escapeHtml(selectedWord.ipa)}</span>` : ""}
+            ${
+              selectedWord.ipa
+                ? `<span class="muted-text" style="font-size:0.86rem;">${escapeHtml(
+                    selectedWord.ipa
+                  )}</span>`
+                : ""
+            }
             <button id="lookupSpeakBtn" class="speak-btn" style="width:32px;height:32px;font-size:0.95rem;" title="Pronounce word" type="button">🔊</button>
             <button id="lookupTranslateBtn" class="btn btn-secondary btn-sm" type="button" ${
               isTranslatingLookup ? "disabled" : ""
@@ -4902,7 +5457,8 @@ function renderStep5(words) {
     : "";
 
   const passageBadgeText =
-    passage?.styleLabel || getReadingPreset(passage?.style || "scientific", passage?.language || "en").badge;
+    passage?.styleLabel ||
+    getReadingPreset(passage?.style || "scientific", passage?.language || "en").badge;
 
   studyStageEl.innerHTML = `
     <div class="reading-controls-card">
@@ -4970,9 +5526,9 @@ function renderStep5(words) {
       </div>
 
       ${
-        !hasKey
+        !hasAiRoute
           ? `<div class="reading-notice">
-              <span>Paste your free Gemini API key in <strong>Section 5 (AI Setup)</strong> in the sidebar to generate passages.</span>
+              <span>Configure <strong>AI_PROXY_URL</strong> or enter a local Gemini API key in <strong>Section 5</strong> to generate passages.</span>
               <button id="focusApiKeyBtn" class="btn btn-secondary btn-sm" type="button">Enter API Key</button>
             </div>`
           : ""
@@ -4989,7 +5545,9 @@ function renderStep5(words) {
 
       ${
         state.readingError
-          ? `<div class="write-feedback feedback-wrong" style="margin-top:0;">${escapeHtml(state.readingError)}</div>`
+          ? `<div class="write-feedback feedback-wrong" style="margin-top:0;">${escapeHtml(
+              state.readingError
+            )}</div>`
           : ""
       }
     </div>
@@ -5032,7 +5590,9 @@ function renderStep5(words) {
                   const count = analysis.counts[w.id] || 0;
                   const cls = count >= 2 ? "ok" : count === 1 ? "low" : "missing";
                   return `
-                    <button type="button" class="usage-chip ${cls}" data-chip-word-id="${escapeHtml(w.id)}">
+                    <button type="button" class="usage-chip ${cls}" data-chip-word-id="${escapeHtml(
+                    w.id
+                  )}">
                       <span>${escapeHtml(w.word)}</span>
                       <span class="usage-count">×${count}</span>
                     </button>
@@ -5046,7 +5606,9 @@ function renderStep5(words) {
           <div class="study-card empty-state">
             <h3>Contextual Reading Practice</h3>
             <p class="muted-text">
-              Generate a level-matched passage (${escapeHtml(activePreset.targetRange)}) weaving all <strong>${words.length}</strong> of today's daily words into natural context. Click any highlighted word while reading to see its meaning, translation, and pronunciation.
+              Generate a level-matched passage (${escapeHtml(
+                activePreset.targetRange
+              )}) weaving all <strong>${words.length}</strong> of today's daily words into natural context. Click any highlighted word while reading to see its meaning, translation, and pronunciation.
             </p>
           </div>
         `
@@ -5139,7 +5701,9 @@ function renderStep5(words) {
     });
   });
 
-  document.getElementById("generateQuizBtn")?.addEventListener("click", generatePassageComprehensionQuiz);
+  document
+    .getElementById("generateQuizBtn")
+    ?.addEventListener("click", generatePassageComprehensionQuiz);
 
   studyStageEl.querySelectorAll("[data-quiz-q]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -5187,7 +5751,6 @@ function buildSatOptions(targetWordObj, wordPool, todayWords = []) {
     return true;
   };
 
-  // 1. Prioritize distractors from TODAY'S words (same language first)
   const todaySameLang = shuffleArray(
     (Array.isArray(todayWords) ? todayWords : []).filter(
       (item) =>
@@ -5215,7 +5778,6 @@ function buildSatOptions(targetWordObj, wordPool, todayWords = []) {
     }
   }
 
-  // 2. Fill remaining slots from other checked words or fallback distractors if needed
   const sameLangPool = shuffleArray(
     (Array.isArray(wordPool) ? wordPool : []).filter(
       (item) =>
@@ -5241,7 +5803,9 @@ function renderNavBar(total, endLabel) {
   const isLast = state.currentIndex === total - 1;
   return `
     <div class="nav-controls">
-      <button id="prevBtn" class="btn btn-ghost" type="button" ${state.currentIndex === 0 ? "disabled" : ""}>
+      <button id="prevBtn" class="btn btn-ghost" type="button" ${
+        state.currentIndex === 0 ? "disabled" : ""
+      }>
         ← Previous
       </button>
       <div class="nav-right">
@@ -5269,7 +5833,10 @@ function buildWordMatchRegex(word, langCode = "en", globalFlag = false) {
 
   const chars = Array.from(word.trim());
   if (chars.length >= 4 && !word.includes(" ")) {
-    return new RegExp(`(?<![\\p{L}\\p{M}])(${escaped}[\\p{L}\\p{M}]{0,4})(?![\\p{L}\\p{M}])`, flags);
+    return new RegExp(
+      `(?<![\\p{L}\\p{M}])(${escaped}[\\p{L}\\p{M}]{0,4})(?![\\p{L}\\p{M}])`,
+      flags
+    );
   }
 
   return new RegExp(`(?<![\\p{L}\\p{M}])(${escaped})(?![\\p{L}\\p{M}])`, flags);
