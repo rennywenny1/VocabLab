@@ -6,15 +6,49 @@
   <title>VocabLab!</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230d9488'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-family='system-ui,sans-serif' font-weight='800' font-size='28' fill='%23ffffff'%3EVL!%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="project.css" />
-  <!-- PDF.js for reading uploaded PDF files directly in the browser -->
+  <!-- PDF.js for reading uploaded PDF files & books directly in the browser -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 </head>
 <body>
+  <div id="navDrawerBackdrop" class="nav-drawer-backdrop hidden" aria-hidden="true"></div>
+
+  <nav id="navDrawer" class="nav-drawer hidden" aria-label="Primary menu">
+    <div class="nav-drawer-header">
+      <strong>VocabLab Menu</strong>
+      <button id="closeNavDrawerBtn" class="modal-close-btn" type="button" aria-label="Close menu">✕</button>
+    </div>
+    <div class="nav-drawer-items">
+      <button class="drawer-nav-btn active" data-view="study" type="button">
+        <span>📚</span>
+        <span>Study Workspace</span>
+      </button>
+      <button class="drawer-nav-btn" data-view="upload" type="button">
+        <span>📄</span>
+        <span>Upload Word List</span>
+      </button>
+      <button class="drawer-nav-btn" data-view="reader" type="button">
+        <span>📖</span>
+        <span>Book Reader</span>
+      </button>
+    </div>
+  </nav>
+
   <div class="app-shell">
     <!-- Sidebar: Account, Friends, File Library, Highlights, Daily Queue, Translation & AI Setup -->
     <aside class="sidebar">
       <div class="brand">
-        <h1>VocabLab!</h1>
+        <div class="brand-left">
+          <button
+            id="hamburgerMenuBtn"
+            class="hamburger-btn"
+            type="button"
+            aria-label="Open menu"
+            aria-expanded="false"
+          >
+            ☰
+          </button>
+          <h1>VocabLab!</h1>
+        </div>
         <div
           id="streakBadge"
           class="streak-badge unlit"
@@ -82,7 +116,7 @@
         </div>
       </section>
 
-      <section class="panel">
+      <section id="sidebarUploadSection" class="panel">
         <h2>1. Upload Word Lists</h2>
 
         <div class="field-row">
@@ -120,7 +154,7 @@
         <p class="muted-text small-note" style="margin-bottom:4px;">
           Need to format a list? Paste this prompt into an AI:
         </p>
-        <code style="display:block;font-size:0.75rem;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px;margin-bottom:10px;user-select:all;word-break:break-word;">
+        <code>
           Put my vocabulary list into a clean 2-column table with WORDS on the left and DEFINITIONS on the right. Include only the words and short definitions—no numbers, examples, or extra text.
         </code>
         <input
@@ -152,7 +186,7 @@
           <span id="highlightsCountBadge" class="badge">0 words</span>
         </div>
         <div id="highlightsFileList" class="file-list">
-          <p class="muted-text small-note">Double-click any word while studying to highlight and save it by language.</p>
+          <p class="muted-text small-note">Hold and drag across any word while studying to highlight and save it by language.</p>
         </div>
       </section>
 
@@ -225,14 +259,14 @@
       <section class="panel">
         <h2>5. AI Setup</h2>
         <p class="muted-text small-note">
-          Paste your free Gemini API key from Google AI Studio to generate example sentences in any language, Step 4 questions (one at a time), and level-scaled passages in Step 5. Saved privately to your account.
+          AI calls route through your configured serverless endpoint when set, with optional local key fallback for development.
         </p>
         <div class="api-key-row">
           <input
             type="password"
             id="geminiApiKeyInput"
             class="text-input"
-            placeholder="Paste Gemini API key..."
+            placeholder="Optional local Gemini API key..."
             autocomplete="off"
           />
           <button id="toggleApiKeyBtn" class="btn btn-ghost btn-sm" type="button" title="Show or hide key">Show</button>
@@ -258,39 +292,86 @@
         </div>
       </div>
 
-      <header class="stepper" role="tablist" aria-label="Study steps">
-        <button class="step-tab active" data-step="1" type="button" role="tab">
-          <span class="step-num">1</span>
-          <span>Introduce</span>
-        </button>
-        <button class="step-tab" data-step="2" type="button" role="tab">
-          <span class="step-num">2</span>
-          <span>Flashcards</span>
-        </button>
-        <button class="step-tab" data-step="3" type="button" role="tab">
-          <span class="step-num">3</span>
-          <span>Write It</span>
-        </button>
-        <button class="step-tab" data-step="4" type="button" role="tab">
-          <span class="step-num">4</span>
-          <span>Questions</span>
-        </button>
-        <button class="step-tab" data-step="5" type="button" role="tab">
-          <span class="step-num">5</span>
-          <span>Reading</span>
-        </button>
-      </header>
-
-      <div class="progress-bar-wrap">
-        <div class="progress-track">
-          <div id="progressBarFill" class="progress-fill"></div>
+      <!-- Dedicated Upload Word List View -->
+      <section id="uploadView" class="subview-card hidden">
+        <div class="subview-header">
+          <div>
+            <h2>Upload Word List</h2>
+            <p class="muted-text small-note" style="margin:0;">
+              Import vocabulary decks or load the sample deck to practice across the 5-step study flow.
+            </p>
+          </div>
+          <button id="backFromUploadBtn" class="btn btn-ghost btn-sm" type="button">← Back to Study</button>
         </div>
-        <span id="progressText" class="progress-label">0 / 0</span>
-      </div>
-
-      <section id="studyStage" class="study-stage">
-        <!-- Dynamic content rendered by project.js -->
+        <div id="uploadViewMount"></div>
       </section>
+
+      <!-- Dedicated Book Reader View -->
+      <section id="bookReaderView" class="subview-card hidden">
+        <div class="subview-header">
+          <div>
+            <h2>Book Reader</h2>
+            <p id="bookStorageQuotaText" class="muted-text small-note" style="margin:0;">
+              PDF books are stored locally in IndexedDB on your device.
+            </p>
+          </div>
+          <div class="subview-header-actions">
+            <label class="btn btn-secondary btn-sm" for="bookPdfInput">
+              + Upload Book PDF
+            </label>
+            <input type="file" id="bookPdfInput" accept=".pdf,application/pdf" style="display:none;" />
+            <button id="backFromReaderBtn" class="btn btn-ghost btn-sm" type="button">← Back to Study</button>
+          </div>
+        </div>
+
+        <div id="bookReaderStatus" class="status-text"></div>
+        <div id="savedBooksBar" class="saved-books-bar"></div>
+        <div id="bookReaderStage" class="book-reader-stage">
+          <div class="study-card empty-state">
+            <h3>No PDF Book Loaded</h3>
+            <p class="muted-text">
+              Upload a PDF book (such as <em>Crime and Punishment</em>) above to flip pages and highlight words across upcoming pages.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Main 5-Step Study Flow -->
+      <div id="studyFlowContainer">
+        <header class="stepper" role="tablist" aria-label="Study steps">
+          <button class="step-tab active" data-step="1" type="button" role="tab">
+            <span class="step-num">1</span>
+            <span>Introduce</span>
+          </button>
+          <button class="step-tab" data-step="2" type="button" role="tab">
+            <span class="step-num">2</span>
+            <span>Flashcards</span>
+          </button>
+          <button class="step-tab" data-step="3" type="button" role="tab">
+            <span class="step-num">3</span>
+            <span>Write It</span>
+          </button>
+          <button class="step-tab" data-step="4" type="button" role="tab">
+            <span class="step-num">4</span>
+            <span>Questions</span>
+          </button>
+          <button class="step-tab" data-step="5" type="button" role="tab">
+            <span class="step-num">5</span>
+            <span>Reading</span>
+          </button>
+        </header>
+
+        <div class="progress-bar-wrap">
+          <div class="progress-track">
+            <div id="progressBarFill" class="progress-fill"></div>
+          </div>
+          <span id="progressText" class="progress-label">0 / 0</span>
+        </div>
+
+        <section id="studyStage" class="study-stage">
+          <!-- Dynamic content rendered by project.js -->
+        </section>
+      </div>
     </main>
   </div>
 
