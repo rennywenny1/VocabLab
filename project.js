@@ -5299,8 +5299,8 @@ function renderStep4(w, todayWords, allCheckedWords) {
       ${
         !hasAiRoute && !hasGeneratedCurrent
           ? `<div class="reading-notice" style="margin-bottom:14px;">
-              <span>Configure <strong>AI_PROXY_URL</strong> or add a local Gemini API key in <strong>AI Setup</strong> to generate questions.</span>
-              <button id="focusSatKeyBtn" class="btn btn-secondary btn-sm" type="button">Enter API Key</button>
+              <span>Configure <strong>AI_PROXY_URL</strong> or add a local Gemini API key in the <strong>☰ AI Setup</strong> menu to generate questions.</span>
+              <button id="focusSatKeyBtn" class="btn btn-secondary btn-sm" type="button">Open AI Setup</button>
             </div>`
           : ""
       }
@@ -5472,8 +5472,11 @@ function renderStep4(w, todayWords, allCheckedWords) {
   });
 
   document.getElementById("focusSatKeyBtn")?.addEventListener("click", () => {
-    geminiApiKeyInput?.scrollIntoView({ behavior: "smooth", block: "center" });
-    geminiApiKeyInput?.focus();
+    setNavDrawerOpen(true);
+    setTimeout(() => {
+      geminiApiKeyInput?.scrollIntoView({ behavior: "smooth", block: "center" });
+      geminiApiKeyInput?.focus();
+    }, 180);
   });
 
   studyStageEl.querySelectorAll(".sat-option-btn").forEach((btn) => {
@@ -5808,8 +5811,8 @@ function renderStep5(words) {
       ${
         !hasAiRoute
           ? `<div class="reading-notice">
-              <span>Configure <strong>AI_PROXY_URL</strong> or enter a local Gemini API key in <strong>AI Setup</strong> to generate passages.</span>
-              <button id="focusApiKeyBtn" class="btn btn-secondary btn-sm" type="button">Enter API Key</button>
+              <span>Configure <strong>AI_PROXY_URL</strong> or enter a local Gemini API key in the <strong>☰ AI Setup</strong> menu to generate passages.</span>
+              <button id="focusApiKeyBtn" class="btn btn-secondary btn-sm" type="button">Open AI Setup</button>
             </div>`
           : ""
       }
@@ -5932,8 +5935,11 @@ function renderStep5(words) {
   });
 
   document.getElementById("focusApiKeyBtn")?.addEventListener("click", () => {
-    geminiApiKeyInput?.scrollIntoView({ behavior: "smooth", block: "center" });
-    geminiApiKeyInput?.focus();
+    setNavDrawerOpen(true);
+    setTimeout(() => {
+      geminiApiKeyInput?.scrollIntoView({ behavior: "smooth", block: "center" });
+      geminiApiKeyInput?.focus();
+    }, 180);
   });
 
   document.getElementById("lookupSpeakBtn")?.addEventListener("click", () => {
