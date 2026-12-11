@@ -1040,10 +1040,13 @@ async function renderBookReaderPage() {
   document.getElementById("prevBookPageBtn")?.addEventListener("click", () => turnBookPage(-1));
   document.getElementById("nextBookPageBtn")?.addEventListener("click", () => turnBookPage(1));
 
-  bookReaderStageEl.querySelectorAll("[data-book-word]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const sel = window.getSelection();
-      if (sel && !sel.isCollapsed && sel.toString().trim().length > 1) return;
+bookReaderStageEl.querySelectorAll("[data-book-word]").forEach((btn) => {
+    let holdTimer = null;
+    let startX = 0;
+    let startY = 0;
+    let didHold = false;
+
+    const triggerHighlightToggle = () => {
       const clean = cleanSelectedTerm(btn.dataset.bookWord);
       if (!clean) return;
       if (isWordCrossPageHighlighted(clean)) {
@@ -1055,6 +1058,55 @@ async function renderBookReaderPage() {
           pageNumber: activeBookPage,
           bookId: activeBookRecord.id
         });
+      }
+    };
+
+    const cancelHold = () => {
+      if (holdTimer) {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+      }
+    };
+
+    btn.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      didHold = false;
+      startX = e.clientX;
+      startY = e.clientY;
+      cancelHold();
+
+      holdTimer = setTimeout(() => {
+        holdTimer = null;
+        didHold = true;
+        if (navigator.vibrate) navigator.vibrate(25);
+        triggerHighlightToggle();
+      }, 450);
+    });
+
+    btn.addEventListener("pointermove", (e) => {
+      if (!holdTimer) return;
+      if (Math.hypot(e.clientX - startX, e.clientY - startY) > 8) {
+        cancelHold();
+      }
+    });
+
+    btn.addEventListener("pointerup", cancelHold);
+    btn.addEventListener("pointercancel", cancelHold);
+    btn.addEventListener("pointerleave", cancelHold);
+
+    btn.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+    });
+
+    btn.addEventListener("click", (e) => {
+      if (didHold) {
+        didHold = false;
+        e.preventDefault();
+        return;
+      }
+      // Allow keyboard activation (Enter/Space) while ignoring quick taps
+      if (e.detail === 0) {
+        triggerHighlightToggle();
       }
     });
   });
