@@ -896,47 +896,66 @@ async function turnBookPage(delta) {
   }, 250);
 }
 
-function renderHighlightedBookText(text, langCode = "en") {
-  const safeText = escapeHtml(text);
+// Build clickable/highlightable word boxes positioned directly over the PDF canvas
+function buildPdfOverlayBoxes(textItems, viewport, pageLang) {
   const roots = getAllHighlightedRoots();
-  if (!roots.length) return safeText;
+  const familyMatchers = roots.map((r) => ({
+    baseWord: r.word,
+    regex: buildWordFamilyRegex(r.word, pageLang, true)
+  }));
 
-  const spans = [];
-  for (const item of roots) {
-    const regex = buildWordFamilyRegex(item.word, langCode, true);
-    regex.lastIndex = 0;
+  const boxes = [];
+
+  for (const item of textItems) {
+    if (!item || !item.str || !item.str.trim() || !Array.isArray(item.transform)) continue;
+
+    const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+    const fontHeight = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12;
+    const baseLeft = tx[4];
+    const baseTop = tx[5] - fontHeight;
+    const totalWidth = Math.max(4, (item.width || item.str.length * 6) * viewport.scale);
+
+    const tokenRegex = /\S+/g;
     let m;
-    while ((m = regex.exec(safeText)) !== null) {
-      const start = m.index;
-      const end = start + m[0].length;
-      const overlaps = spans.some((s) => !(end <= s.start || start >= s.end));
-      if (!overlaps) {
-        spans.push({ start, end, text: m[0], baseWord: item.word });
-      }
-      if (m[0].length === 0) regex.lastIndex++;
+    while ((m = tokenRegex.exec(item.str)) !== null) {
+      const tok = m[0];
+      const clean = cleanSelectedTerm(tok);
+      if (!clean) continue;
+
+      const startRatio = m.index / Math.max(1, item.str.length);
+      const lenRatio = tok.length / Math.max(1, item.str.length);
+      const x = baseLeft + startRatio * totalWidth;
+      const w = Math.max(8, lenRatio * totalWidth);
+      const h = Math.max(10, fontHeight * 1.15);
+
+      const isHi = familyMatchers.some((fm) => {
+        fm.regex.lastIndex = 0;
+        return fm.regex.test(clean);
+      });
+
+      boxes.push({
+        x,
+        y: baseTop,
+        w,
+        h,
+        word: clean,
+        highlighted: isHi
+      });
     }
   }
 
-  spans.sort((a, b) => a.start - b.start);
-
-  let out = "";
-  let cursor = 0;
-  for (const span of spans) {
-    out += safeText.slice(cursor, span.start);
-    out += `<button type="button" class="book-word-token highlighted" data-book-word="${escapeHtml(
-      span.baseWord
-    )}">${span.text}</button>`;
-    cursor = span.end;
-  }
-  out += safeText.slice(cursor);
-  return out;
+  return boxes;
 }
 
 async function renderBookReaderPage() {
   if (!bookReaderStageEl || !activeBookPdfDoc || !activeBookRecord) return;
 
   const page = await activeBookPdfDoc.getPage(activeBookPage);
-  const viewport = page.getViewport({ scale: 1.25 });
+  const baseWidth = Math.min(820, Math.max(280, (bookReaderStageEl.clientWidth || 720) - 48));
+  const unscaledViewport = page.getViewport({ scale: 1 });
+  const renderScale = baseWidth / unscaledViewport.width;
+  const viewport = page.getViewport({ scale: renderScale });
+
   const textContent = await page.getTextContent();
   activeBookPageText = textContent.items
     .map((item) => item.str || "")
@@ -946,10 +965,23 @@ async function renderBookReaderPage() {
 
   const turnClass = pageTurnDirection === "prev" ? "turning-prev" : "turning-next";
   const pageLang = resolveWordLang(activeBookPageText.slice(0, 120), "en");
+  const overlayBoxes = buildPdfOverlayBoxes(textContent.items, viewport, pageLang);
 
-  const renderedTextHtml = activeBookPageText
-    ? renderHighlightedBookText(activeBookPageText, pageLang)
-    : `<p class="muted-text">No selectable text layer on this page.</p>`;
+  const overlayHtml = overlayBoxes
+    .map(
+      (b) => `
+      <button
+        type="button"
+        class="book-overlay-hit${b.highlighted ? " highlighted" : ""}"
+        style="left:${b.x.toFixed(1)}px;top:${b.y.toFixed(1)}px;width:${b.w.toFixed(
+          1
+        )}px;height:${b.h.toFixed(1)}px;"
+        title="${escapeHtml(b.word)} (${b.highlighted ? "click to remove highlight" : "click to highlight all forms"})"
+        data-book-word="${escapeHtml(b.word)}"
+      ></button>
+    `
+    )
+    .join("");
 
   const activeHighlightsList = highlightedWords.length
     ? highlightedWords
@@ -960,7 +992,7 @@ async function renderBookReaderPage() {
             )}">${escapeHtml(w)} (all forms) ✕</button>`
         )
         .join("")
-    : `<span class="muted-text small-note" style="margin:0;">Hold and drag (or click) any word on this page to highlight its forms on this page and upcoming pages.</span>`;
+    : `<span class="muted-text small-note" style="margin:0;">Click or drag-select any word directly on the PDF page to highlight its forms here and on upcoming pages.</span>`;
 
   bookReaderStageEl.innerHTML = `
     <div class="book-reader-sheet ${turnClass}">
@@ -980,11 +1012,12 @@ async function renderBookReaderPage() {
       </div>
 
       <div class="book-canvas-wrap">
-        <canvas id="bookPdfCanvas"></canvas>
-      </div>
-
-      <div class="book-text-layer" id="bookExtractedTextLayer">
-        ${renderedTextHtml}
+        <div class="book-stage-box" style="width:${Math.round(viewport.width)}px;height:${Math.round(
+          viewport.height
+        )}px;">
+          <canvas id="bookPdfCanvas"></canvas>
+          <div class="book-pdf-overlay" id="bookPdfOverlay">${overlayHtml}</div>
+        </div>
       </div>
 
       <div>
@@ -996,8 +1029,8 @@ async function renderBookReaderPage() {
 
   const canvas = document.getElementById("bookPdfCanvas");
   if (canvas) {
-    canvas.width = viewport.width;
-    canvas.height = viewport.height;
+    canvas.width = Math.round(viewport.width);
+    canvas.height = Math.round(viewport.height);
     const ctx = canvas.getContext("2d");
     if (ctx) {
       await page.render({ canvasContext: ctx, viewport }).promise;
