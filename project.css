@@ -63,7 +63,7 @@ select {
   margin: 0 0 10px;
 }
 
-/* ---------- Top-Left Hamburger Menu & Navigation Drawer ---------- */
+/* ---------- Top-Left Hamburger Menu & Slide-Out Drawer ---------- */
 .brand-left {
   display: flex;
   align-items: center;
@@ -85,7 +85,7 @@ select {
   font-weight: 700;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
 }
 
 .hamburger-btn:hover {
@@ -94,11 +94,25 @@ select {
   color: var(--primary);
 }
 
+.hamburger-btn:active {
+  transform: scale(0.95);
+}
+
 .nav-drawer-backdrop {
   position: fixed;
   inset: 0;
   z-index: 1200;
   background: rgba(15, 23, 42, 0.38);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.17s ease, visibility 0.17s ease;
+}
+
+.nav-drawer-backdrop.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
 }
 
 .nav-drawer {
@@ -106,7 +120,7 @@ select {
   top: 0;
   left: 0;
   bottom: 0;
-  width: 270px;
+  width: 275px;
   max-width: 85vw;
   z-index: 1210;
   background: var(--surface);
@@ -116,18 +130,18 @@ select {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  animation: drawerSlideIn 0.18s ease-out;
+  transform: translateX(-100%);
+  opacity: 0.85;
+  visibility: hidden;
+  pointer-events: none;
+  transition: transform 0.17s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.17s ease, visibility 0.17s ease;
 }
 
-@keyframes drawerSlideIn {
-  from {
-    transform: translateX(-14px);
-    opacity: 0.7;
-  }
-  to {
-    transform: translateX(0);
-    opacity: 1;
-  }
+.nav-drawer.is-open {
+  transform: translateX(0);
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
 }
 
 .nav-drawer-header {
@@ -992,36 +1006,35 @@ select {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  transition: transform 0.24s ease, opacity 0.24s ease;
 }
 
 .book-reader-sheet.turning-next {
-  animation: pageTurnNext 0.26s ease;
+  animation: pageTurnNext 0.24s ease;
 }
 
 .book-reader-sheet.turning-prev {
-  animation: pageTurnPrev 0.26s ease;
+  animation: pageTurnPrev 0.24s ease;
 }
 
 @keyframes pageTurnNext {
   0% {
     opacity: 0.45;
-    transform: translateX(14px) rotateY(-3deg);
+    transform: translateX(14px);
   }
   100% {
     opacity: 1;
-    transform: translateX(0) rotateY(0);
+    transform: translateX(0);
   }
 }
 
 @keyframes pageTurnPrev {
   0% {
     opacity: 0.45;
-    transform: translateX(-14px) rotateY(3deg);
+    transform: translateX(-14px);
   }
   100% {
     opacity: 1;
-    transform: translateX(0) rotateY(0);
+    transform: translateX(0);
   }
 }
 
