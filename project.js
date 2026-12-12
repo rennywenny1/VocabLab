@@ -76,7 +76,6 @@ let activeBookPageText = "";
 let pageTurnDirection = "next";
 let isPageTurning = false;
 let highlightedWords = []; // Lightweight cross-page word list synced with user data
-let bookTranslationPopoverEl = null;
 
 // Configure PDF.js worker
 if (window.pdfjsLib) {
@@ -94,14 +93,14 @@ const MIN_DAILY_WORDS = 10;
 const MAX_DAILY_REVIEWS = 25;
 
 const GEMINI_FREE_MODELS = [
-  "gemini-3.8-flash",
   "gemini-2.5-flash",
-  "gemini-2.5-flash-lite"
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash"
 ];
 
 const GEMINI_TTS_MODELS = [
-  "gemini-3.8-flash",
-  "gemini-2.5-flash-preview-tts"
+  "gemini-2.5-flash-preview-tts",
+  "gemini-2.0-flash"
 ];
 
 let cachedWorkingGeminiModel = null;
@@ -600,7 +599,6 @@ function setNavDrawerOpen(isOpen) {
 function switchWorkspaceView(viewName) {
   activeView = ["study", "upload", "reader"].includes(viewName) ? viewName : "study";
   setNavDrawerOpen(false);
-  hideBookTranslationPopover(true);
 
   studyFlowContainerEl?.classList.toggle("hidden", activeView !== "study");
   uploadViewEl?.classList.toggle("hidden", activeView !== "upload");
@@ -644,13 +642,8 @@ function bindDrawerAndReaderEvents() {
   });
 
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      if (bookTranslationPopoverEl) {
-        hideBookTranslationPopover();
-      }
-      if (navDrawerEl?.classList.contains("is-open")) {
-        setNavDrawerOpen(false);
-      }
+    if (e.key === "Escape" && navDrawerEl?.classList.contains("is-open")) {
+      setNavDrawerOpen(false);
     }
   });
 
@@ -954,208 +947,8 @@ function buildPdfOverlayBoxes(textItems, viewport, pageLang) {
   return boxes;
 }
 
-// ---------- Book Reader Dictionary & Translation Popup ----------
-function hideBookTranslationPopover(immediate = false) {
-  const el = bookTranslationPopoverEl;
-  if (!el) return;
-  bookTranslationPopoverEl = null;
-
-  if (immediate) {
-    el.remove();
-    return;
-  }
-
-  el.classList.add("is-closing");
-  setTimeout(() => el.remove(), 145);
-}
-
-function positionBookTranslationPopover(el, anchorRect) {
-  if (!el || !anchorRect) return;
-  const halfWidth = 172;
-  const centerX = Math.max(
-    halfWidth,
-    Math.min(window.innerWidth - halfWidth, anchorRect.left + anchorRect.width / 2)
-  );
-  const showBelow = anchorRect.top < 195;
-  const topY = showBelow ? anchorRect.bottom : anchorRect.top;
-
-  el.style.left = `${centerX}px`;
-  el.style.top = `${topY}px`;
-  el.classList.toggle("below", showBelow);
-}
-
-async function enrichBookPopupWord(wordObj, wordLang, targetLang) {
-  const tasks = [];
-
-  if (!wordObj.turkish || (wordObj.turkishLang && wordObj.turkishLang !== targetLang)) {
-    tasks.push(
-      fetchGoogleTranslate(
-        wordObj.word,
-        wordObj.pos || "",
-        wordLang === "auto" ? "auto" : wordLang,
-        targetLang
-      )
-        .then(({ translation, romanization }) => {
-          if (translation) {
-            wordObj.turkish = translation;
-            wordObj.turkishLang = targetLang;
-          }
-          if (!wordObj.ipa && romanization && romanization.toLowerCase() !== wordObj.word.toLowerCase()) {
-            wordObj.ipa = romanization;
-          }
-        })
-        .catch(() => {})
-    );
-  }
-
-  const isGenericDef =
-    !wordObj.definition ||
-    /^Highlighted in book|^Saved from Reading/i.test(wordObj.definition);
-
-  if (wordLang === "en" && (!wordObj.ipa || !wordObj.pos || isGenericDef)) {
-    tasks.push(
-      fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(wordObj.word)}`)
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          const entry = Array.isArray(data) ? data[0] : null;
-          if (!entry) return;
-          if (!wordObj.ipa) {
-            wordObj.ipa =
-              entry.phonetic || entry.phonetics?.find((p) => p.text)?.text || "";
-          }
-          const firstMeaning = entry.meanings?.[0];
-          if (!wordObj.pos && firstMeaning?.partOfSpeech) {
-            wordObj.pos = firstMeaning.partOfSpeech;
-          }
-          const firstDef = firstMeaning?.definitions?.[0]?.definition;
-          if (isGenericDef && firstDef) {
-            wordObj.definition = firstDef;
-          }
-        })
-        .catch(() => {})
-    );
-  }
-
-  await Promise.all(tasks);
-  saveState();
-}
-
-async function showBookWordPopup(word, wordLang, anchorRect) {
-  hideBookTranslationPopover(true);
-
-  const targetLang = state.settings.targetLang || "tr";
-  const targetLangName = getLangName(targetLang);
-  const { wordObj } = findWordInHighlightsDeck(word, wordLang);
-  const details = wordObj || findExistingWordDetails(word, wordLang);
-
-  const pop = document.createElement("div");
-  pop.className = "book-translation-popover";
-  pop.setAttribute("role", "dialog");
-  pop.setAttribute("aria-label", "Word translation and details");
-
-  const renderInner = () => {
-    const posText = details?.pos || "";
-    const ipaText = details?.ipa || "";
-    const hasMatchingTrans =
-      details?.turkish && (!details.turkishLang || details.turkishLang === targetLang);
-    const transText = hasMatchingTrans
-      ? details.turkish
-      : `Translating to ${targetLangName}...`;
-    const isGenericDef =
-      !details?.definition ||
-      /^Highlighted in book|^Saved from Reading/i.test(details.definition);
-    const defText = isGenericDef ? "" : details.definition;
-    const currentDiff = details?.srs?.difficulty || "hard";
-
-    pop.innerHTML = `
-      <div class="book-pop-top">
-        <div class="book-pop-title-group">
-          <span class="book-pop-word">${escapeHtml(word)}</span>
-          ${posText ? `<span class="book-pop-pos">${escapeHtml(posText)}</span>` : ""}
-        </div>
-        <div class="book-pop-top-actions">
-          <button type="button" class="book-pop-unhighlight" data-unhighlight-word>Unhighlight</button>
-          <button type="button" class="modal-close-btn" style="position:static;width:24px;height:24px;" data-close-pop aria-label="Close">✕</button>
-        </div>
-      </div>
-
-      <div class="book-pop-ipa-row">
-        <button type="button" class="book-pop-mini-speak" data-speak-pop-word title="Pronounce word">🔊</button>
-        <span>${escapeHtml(ipaText || getLangName(wordLang))}</span>
-      </div>
-
-      <p class="book-pop-translation">
-        ${escapeHtml(targetLangName)}: ${escapeHtml(transText)}
-      </p>
-
-      ${
-        defText
-          ? `<div class="book-pop-def-row">
-              <p class="book-pop-def">${escapeHtml(defText)}</p>
-              <button type="button" class="book-pop-mini-speak" data-speak-pop-def title="Read definition">🔊</button>
-            </div>`
-          : ""
-      }
-
-      <div class="book-pop-status-pills" role="group" aria-label="Difficulty level">
-        <button type="button" class="book-pop-pill ${currentDiff === "hard" ? "active" : ""}" data-pop-diff="hard">New / Hard</button>
-        <button type="button" class="book-pop-pill ${currentDiff === "medium" ? "active" : ""}" data-pop-diff="medium">Familiar</button>
-        <button type="button" class="book-pop-pill ${currentDiff === "easy" ? "active" : ""}" data-pop-diff="easy">Mastered</button>
-      </div>
-    `;
-
-    pop.querySelector("[data-close-pop]")?.addEventListener("click", () => {
-      hideBookTranslationPopover();
-    });
-
-    pop.querySelector("[data-unhighlight-word]")?.addEventListener("click", () => {
-      removeCrossPageHighlight(word);
-      hideBookTranslationPopover();
-    });
-
-    pop.querySelector("[data-speak-pop-word]")?.addEventListener("click", () => {
-      speakWord(word, wordLang);
-    });
-
-    pop.querySelector("[data-speak-pop-def]")?.addEventListener("click", () => {
-      if (defText) speakSentence(defText, "en");
-    });
-
-    pop.querySelectorAll("[data-pop-diff]").forEach((pill) => {
-      pill.addEventListener("click", () => {
-        if (!details) return;
-        const srs = ensureSrs(details);
-        srs.difficulty = pill.dataset.popDiff;
-        updateWordSchedule(details);
-        saveState();
-        renderInner();
-      });
-    });
-  };
-
-  renderInner();
-  document.body.appendChild(pop);
-  bookTranslationPopoverEl = pop;
-  positionBookTranslationPopover(pop, anchorRect);
-
-  if (details) {
-    await enrichBookPopupWord(details, wordLang, targetLang);
-    if (bookTranslationPopoverEl === pop) {
-      renderInner();
-      positionBookTranslationPopover(pop, anchorRect);
-    }
-  }
-}
-
-document.addEventListener("pointerdown", (e) => {
-  if (bookTranslationPopoverEl && !bookTranslationPopoverEl.contains(e.target)) {
-    hideBookTranslationPopover();
-  }
-});
-
 async function renderBookReaderPage() {
   if (!bookReaderStageEl || !activeBookPdfDoc || !activeBookRecord) return;
-  hideBookTranslationPopover(true);
 
   const page = await activeBookPdfDoc.getPage(activeBookPage);
   const baseWidth = Math.min(820, Math.max(280, (bookReaderStageEl.clientWidth || 720) - 48));
@@ -1183,9 +976,7 @@ async function renderBookReaderPage() {
         style="left:${b.x.toFixed(1)}px;top:${b.y.toFixed(1)}px;width:${b.w.toFixed(
           1
         )}px;height:${b.h.toFixed(1)}px;"
-        title="${escapeHtml(b.word)} (${
-          b.highlighted ? "tap to view translation" : "press & hold to highlight"
-        })"
+        title="${escapeHtml(b.word)} (${b.highlighted ? "click to remove highlight" : "click to highlight all forms"})"
         data-book-word="${escapeHtml(b.word)}"
       ></button>
     `
@@ -1201,7 +992,7 @@ async function renderBookReaderPage() {
             )}">${escapeHtml(w)} (all forms) ✕</button>`
         )
         .join("")
-    : `<span class="muted-text small-note" style="margin:0;">Press and hold any word on the PDF page to highlight it. Tap any highlighted word once to view its translation.</span>`;
+    : `<span class="muted-text small-note" style="margin:0;">Click or drag-select any word directly on the PDF page to highlight its forms here and on upcoming pages.</span>`;
 
   bookReaderStageEl.innerHTML = `
     <div class="book-reader-sheet ${turnClass}">
@@ -1250,92 +1041,20 @@ async function renderBookReaderPage() {
   document.getElementById("nextBookPageBtn")?.addEventListener("click", () => turnBookPage(1));
 
   bookReaderStageEl.querySelectorAll("[data-book-word]").forEach((btn) => {
-    let holdTimer = null;
-    let startX = 0;
-    let startY = 0;
-    let didHold = false;
-
-    const openPopupForWord = (targetBtn, wordText, wordLang) => {
-      const rect = targetBtn.getBoundingClientRect();
-      showBookWordPopup(wordText, wordLang, rect);
-    };
-
-    const handleHoldComplete = () => {
+    btn.addEventListener("click", () => {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 1) return;
       const clean = cleanSelectedTerm(btn.dataset.bookWord);
       if (!clean) return;
-      const resolvedLang = resolveWordLang(clean, pageLang);
-      const fallbackRect = btn.getBoundingClientRect();
-
-      if (!isWordCrossPageHighlighted(clean)) {
+      if (isWordCrossPageHighlighted(clean)) {
+        removeCrossPageHighlight(clean);
+      } else {
         onWordHighlighted({
           word: clean,
-          langCode: resolvedLang,
+          langCode: resolveWordLang(clean, pageLang),
           pageNumber: activeBookPage,
           bookId: activeBookRecord.id
         });
-      }
-
-      const refreshedBtn =
-        bookReaderStageEl?.querySelector(`[data-book-word="${CSS.escape(clean)}"]`) || btn;
-      const rect = refreshedBtn.getBoundingClientRect();
-      showBookWordPopup(
-        clean,
-        resolvedLang,
-        rect.width || rect.height ? rect : fallbackRect
-      );
-    };
-
-    const cancelHold = () => {
-      if (holdTimer) {
-        clearTimeout(holdTimer);
-        holdTimer = null;
-      }
-    };
-
-    btn.addEventListener("pointerdown", (e) => {
-      if (e.pointerType === "mouse" && e.button !== 0) return;
-      didHold = false;
-      startX = e.clientX;
-      startY = e.clientY;
-      cancelHold();
-
-      holdTimer = setTimeout(() => {
-        holdTimer = null;
-        didHold = true;
-        if (navigator.vibrate) navigator.vibrate(25);
-        handleHoldComplete();
-      }, 450);
-    });
-
-    btn.addEventListener("pointermove", (e) => {
-      if (!holdTimer) return;
-      if (Math.hypot(e.clientX - startX, e.clientY - startY) > 8) {
-        cancelHold();
-      }
-    });
-
-    btn.addEventListener("pointerup", cancelHold);
-    btn.addEventListener("pointercancel", cancelHold);
-    btn.addEventListener("pointerleave", cancelHold);
-
-    btn.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-    });
-
-    btn.addEventListener("click", (e) => {
-      if (didHold) {
-        didHold = false;
-        e.preventDefault();
-        return;
-      }
-
-      const clean = cleanSelectedTerm(btn.dataset.bookWord);
-      if (!clean) return;
-
-      // Single tap works ONLY on already-highlighted words; unhighlighted words ignore taps
-      if (btn.classList.contains("highlighted") || isWordCrossPageHighlighted(clean)) {
-        const resolvedLang = resolveWordLang(clean, pageLang);
-        openPopupForWord(btn, clean, resolvedLang);
       }
     });
   });
@@ -1483,7 +1202,7 @@ function evaluateCurrentTextSelection() {
   if (
     !containerEl ||
     !allowedContainer ||
-    containerEl.closest("button, input, textarea, select, #dblclickHighlightPopover, .book-translation-popover")
+    containerEl.closest("button, input, textarea, select, #dblclickHighlightPopover")
   ) {
     hideSelectionPopover();
     return;
@@ -2119,7 +1838,6 @@ function clearLocalWorkspace() {
   stopSocialLoops();
   clearSentenceAudioCache();
   hideSelectionPopover();
-  hideBookTranslationPopover(true);
   friendProfilesCache = [];
   activeNudges = [];
   sentNudgesToday.clear();
@@ -4374,10 +4092,10 @@ REQUIREMENTS:
 3. TOPIC: ${topicInstruction}
 4. VOCABULARY INTEGRATION: Naturally incorporate EVERY SINGLE word from the list below at least 1–2 times across different paragraphs. Use the exact word (or natural grammatical inflections) in contexts that match its meaning. Do NOT skip any word.
 5. FORMATTING:
-  - First line MUST be: TITLE: <Your Compelling Title>
-  - Follow with a blank line and ${paragraphCountHint} of pure prose.
-  - Do NOT bold, italicize, underline, quote, or add asterisks around the vocabulary words.
-  - Do NOT include bullet points, vocabulary lists, word counts, or any intro/outro notes.
+   - First line MUST be: TITLE: <Your Compelling Title>
+   - Follow with a blank line and ${paragraphCountHint} of pure prose.
+   - Do NOT bold, italicize, underline, quote, or add asterisks around the vocabulary words.
+   - Do NOT include bullet points, vocabulary lists, word counts, or any intro/outro notes.
 
 TARGET VOCABULARY LIST (${words.length} words — ALL MUST APPEAR):
 ${wordLines}`;
