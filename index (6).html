@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VocabLab!</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230d9488'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-family='system-ui,sans-serif' font-weight='800' font-size='28' fill='%23ffffff'%3EVL!%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="project.css" />
+  <!-- PDF.js for reading uploaded PDF word lists & books directly in the browser -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+</head>
+<body>
+  <!-- Slide-out Navigation Drawer & Backdrop -->
+  <div id="navDrawerBackdrop" class="nav-drawer-backdrop" aria-hidden="true"></div>
+
+  <nav id="navDrawer" class="nav-drawer" aria-label="Primary menu" aria-hidden="true">
+    <div class="nav-drawer-header">
+      <strong>VocabLab Menu</strong>
+      <button id="closeNavDrawerBtn" class="modal-close-btn" type="button" aria-label="Close menu">✕</button>
+    </div>
+
+    <div class="nav-drawer-items">
+      <button class="drawer-nav-btn active" data-view="study" type="button">
+        <span>📚</span>
+        <span>Study Workspace</span>
+      </button>
+      <button class="drawer-nav-btn" data-view="upload" type="button">
+        <span>📄</span>
+        <span>Upload Word List</span>
+      </button>
+      <button class="drawer-nav-btn" data-view="reader" type="button">
+        <span>📖</span>
+        <span>Book Reader</span>
+      </button>
+    </div>
+
+    <section class="panel drawer-panel">
+      <h2>Translation &amp; Context</h2>
+      <div class="field-row">
+        <label for="targetLangSelect" class="small-note muted-text">Translate into:</label>
+        <select id="targetLangSelect" class="select-input">
+          <option value="tr" selected>Turkish (Türkçe)</option>
+          <option value="en">English</option>
+          <option value="es">Spanish (Español)</option>
+          <option value="it">Italian (Italiano)</option>
+          <option value="ko">Korean (한국어)</option>
+          <option value="fr">French (Français)</option>
+          <option value="de">German (Deutsch)</option>
+          <option value="ja">Japanese (日本語)</option>
+          <option value="ar">Arabic (العربية)</option>
+          <option value="ru">Russian (Русский)</option>
+        </select>
+      </div>
+      <p class="muted-text small-note">
+        Fetches translations, pronunciation/romanization, and contextual example sentences for today's words.
+      </p>
+      <button id="enrichBtn" class="btn btn-primary full-width" type="button">
+        Enrich Today's Words
+      </button>
+      <div id="enrichStatus" class="status-text"></div>
+    </section>
+
+    <section class="panel drawer-panel">
+      <h2>AI Setup</h2>
+      <p class="muted-text small-note">
+        AI calls route through your configured serverless endpoint when set, with optional local key fallback for testing.
+      </p>
+      <div class="api-key-row">
+        <input
+          type="password"
+          id="geminiApiKeyInput"
+          class="text-input"
+          placeholder="Optional local Gemini API key..."
+          autocomplete="off"
+        />
+        <button id="toggleApiKeyBtn" class="btn btn-ghost btn-sm" type="button" title="Show or hide key">Show</button>
+      </div>
+      <div class="api-key-actions">
+        <button id="saveApiKeyBtn" class="btn btn-primary btn-sm" type="button">Save Key</button>
+        <button id="clearApiKeyBtn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+      </div>
+      <div id="apiKeyStatus" class="status-text"></div>
+    </section>
+  </nav>
+
+  <div class="app-shell">
+    <!-- Sidebar: Account, Friends, File Library, Highlights & Daily Queue -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-left">
+          <button
+            id="hamburgerMenuBtn"
+            class="hamburger-btn"
+            type="button"
+            aria-label="Open menu"
+            aria-expanded="false"
+            aria-controls="navDrawer"
+          >
+            ☰
+          </button>
+          <h1>VocabLab!</h1>
+        </div>
+        <div
+          id="streakBadge"
+          class="streak-badge unlit"
+          title="Finish today's Step 3 (Write It) & Step 4 (Questions) to light your streak!"
+        >
+          <span id="streakFlame" class="streak-flame" aria-hidden="true">🔥</span>
+          <span id="streakCount" class="streak-count">0</span>
+        </div>
+      </div>
+
+      <section class="panel auth-panel">
+        <h2>Account &amp; Cloud Sync</h2>
+        <button id="googleSignInBtn" class="btn google-btn full-width" type="button">
+          <span class="google-g">G</span>
+          <span>Sign in with Google</span>
+        </button>
+
+        <div id="userProfile" class="user-profile hidden">
+          <div class="user-info">
+            <span id="userName" class="user-name"></span>
+            <span id="userEmail" class="user-email"></span>
+          </div>
+          <button id="signOutBtn" class="btn btn-ghost btn-sm" type="button">Sign Out</button>
+        </div>
+
+        <div id="authStatus" class="status-text"></div>
+      </section>
+
+      <section id="friendsPanel" class="panel">
+        <div class="panel-header">
+          <h2>Friends &amp; Streaks</h2>
+          <span id="friendsCountBadge" class="badge">0</span>
+        </div>
+
+        <p id="friendsSignedOutNote" class="muted-text small-note">
+          Sign in with Google to get your friend code, add friends, see online status &amp; streaks, and send nudges.
+        </p>
+
+        <div id="friendsSignedInBody" class="hidden">
+          <div class="friend-code-box">
+            <div class="friend-code-meta">
+              <span class="small-note muted-text" style="margin:0;">Your Friend Code</span>
+              <strong id="myFriendCode" class="friend-code-value">------</strong>
+            </div>
+            <button id="copyFriendCodeBtn" class="btn btn-ghost btn-sm" type="button">Copy</button>
+          </div>
+
+          <form id="addFriendForm" class="add-friend-form">
+            <input
+              type="text"
+              id="friendCodeInput"
+              class="text-input"
+              placeholder="Enter friend code..."
+              maxlength="16"
+              autocomplete="off"
+            />
+            <button id="addFriendBtn" class="btn btn-secondary btn-sm" type="button">Add</button>
+          </form>
+
+          <div id="friendsList" class="friends-list">
+            <p class="muted-text small-note">No friends added yet.</p>
+          </div>
+
+          <div id="friendsStatus" class="status-text"></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Select Files to Study</h2>
+          <span id="selectedCount" class="badge">0 today</span>
+        </div>
+        <div id="fileList" class="file-list">
+          <p class="muted-text">No files uploaded yet.</p>
+        </div>
+      </section>
+
+      <section id="highlightsPanel" class="panel">
+        <div class="panel-header">
+          <h2>Highlights</h2>
+          <span id="highlightsCountBadge" class="badge">0 words</span>
+        </div>
+        <div id="highlightsFileList" class="file-list">
+          <p class="muted-text small-note">Hold and drag across any word while studying or reading a book to highlight and save it.</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Daily Goal &amp; Progress</h2>
+          <button id="shuffleQueueBtn" class="btn-link" type="button" title="Reshuffle Steps 2, 3, and 4 independently">
+            Mix Order
+          </button>
+        </div>
+
+        <div class="daily-row">
+          <label for="dailyLimitInput" class="small-note muted-text">Daily new words:</label>
+          <input
+            type="number"
+            id="dailyLimitInput"
+            min="10"
+            max="250"
+            value="15"
+          />
+          <button id="applyDailyLimitBtn" class="btn btn-ghost btn-sm" type="button">Set</button>
+        </div>
+
+        <div id="queueBreakdown" class="queue-breakdown">
+          0 new + 0 mistakes + 0 due
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-box">
+            <span class="stat-label">Step 3 Write</span>
+            <span id="writeStats" class="stat-value">0 / 0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Step 4 Questions</span>
+            <span id="satStats" class="stat-value">0 / 0</span>
+          </div>
+          <div class="stat-box stat-wide">
+            <span class="stat-label">Queued for Tomorrow (Mistakes + Hard)</span>
+            <span id="tomorrowCount" class="stat-value">0 words</span>
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Study Workspace -->
+    <main class="workspace">
+      <div id="nudgeBanner" class="nudge-banner hidden" role="status" aria-live="polite">
+        <div class="nudge-banner-content">
+          <span class="nudge-icon" aria-hidden="true">👋</span>
+          <span id="nudgeBannerText" class="nudge-banner-text"></span>
+        </div>
+        <div class="nudge-banner-actions">
+          <button id="nudgeStartBtn" class="btn btn-primary btn-sm" type="button">Start Today's Words</button>
+          <button id="dismissNudgeBtn" class="btn btn-ghost btn-sm" type="button">Dismiss</button>
+        </div>
+      </div>
+
+      <!-- Dedicated Upload Word List View (opened from ☰ menu) -->
+      <section id="uploadView" class="subview-card hidden">
+        <div class="subview-header">
+          <div>
+            <h2>Upload Word List</h2>
+            <p class="muted-text small-note" style="margin:0;">
+              Import 2-column PDF/TXT vocabulary decks or load the sample SAT deck to practice in the 5-step study flow.
+            </p>
+          </div>
+          <button id="backFromUploadBtn" class="btn btn-ghost btn-sm" type="button">← Back to Study</button>
+        </div>
+
+        <div id="uploadViewMount">
+          <div class="field-row">
+            <label for="uploadLangSelect" class="small-note muted-text">Word list language:</label>
+            <select id="uploadLangSelect" class="select-input">
+              <option value="en" selected>English</option>
+              <option value="auto">Auto-detect</option>
+              <option value="ko">Korean (한국어)</option>
+              <option value="it">Italian (Italiano)</option>
+              <option value="es">Spanish (Español)</option>
+              <option value="fr">French (Français)</option>
+              <option value="de">German (Deutsch)</option>
+              <option value="ja">Japanese (日本語)</option>
+              <option value="zh">Chinese (中文)</option>
+              <option value="ar">Arabic (العربية)</option>
+              <option value="ru">Russian (Русский)</option>
+              <option value="pt">Portuguese (Português)</option>
+              <option value="tr">Turkish (Türkçe)</option>
+              <option value="nl">Dutch (Nederlands)</option>
+              <option value="pl">Polish (Polski)</option>
+              <option value="el">Greek (Ελληνικά)</option>
+              <option value="sv">Swedish (Svenska)</option>
+              <option value="hi">Hindi (हिन्दी)</option>
+            </select>
+          </div>
+
+          <div id="uploadBox" class="upload-box" role="button" tabindex="0">
+            <span class="upload-icon">+</span>
+            <span>Click or drop PDF / TXT file(s)</span>
+            <small>2 columns only: <strong>WORDS</strong> on the left, <strong>DEFINITIONS</strong> on the right</small>
+          </div>
+          <p class="muted-text small-note" style="margin-top:8px;">
+            <strong>Format:</strong> Upload a 2-column PDF/TXT with <strong>WORDS</strong> on the left and <strong>DEFINITIONS</strong> on the right (no numbers or extra notes).
+          </p>
+          <p class="muted-text small-note" style="margin-bottom:4px;">
+            Need to format a list? Paste this prompt into an AI:
+          </p>
+          <code>
+            Put my vocabulary list into a clean 2-column table with WORDS on the left and DEFINITIONS on the right. Include only the words and short definitions—no numbers, examples, or extra text.
+          </code>
+          <input
+            type="file"
+            id="pdfUpload"
+            accept=".pdf,.txt,application/pdf,text/plain"
+            multiple
+            style="display: none;"
+          />
+          <div id="uploadStatus" class="status-text"></div>
+          <button id="loadDemoBtn" class="btn btn-secondary full-width" type="button">
+            Load Sample SAT File
+          </button>
+        </div>
+      </section>
+
+      <!-- Dedicated Book Reader View (opened from ☰ menu) -->
+      <section id="bookReaderView" class="subview-card hidden">
+        <div class="subview-header">
+          <div>
+            <h2>Book Reader</h2>
+            <p id="bookStorageQuotaText" class="muted-text small-note" style="margin:0;">
+              PDF books are stored locally in IndexedDB on your device.
+            </p>
+          </div>
+          <div class="subview-header-actions">
+            <button id="backFromReaderBtn" class="btn btn-ghost btn-sm" type="button">← Back to Study</button>
+          </div>
+        </div>
+
+        <div id="bookUploadBox" class="upload-box" role="button" tabindex="0">
+          <span class="upload-icon">+</span>
+          <span>Click or drop a PDF book to read</span>
+          <small>Stored locally in IndexedDB • Highlighted words and all their forms stay highlighted across upcoming pages</small>
+        </div>
+        <input type="file" id="bookPdfInput" accept=".pdf,application/pdf" style="display:none;" />
+
+        <div id="bookReaderStatus" class="status-text"></div>
+        <div id="savedBooksBar" class="saved-books-bar"></div>
+        <div id="bookReaderStage" class="book-reader-stage">
+          <div class="study-card empty-state">
+            <h3>No PDF Book Loaded</h3>
+            <p class="muted-text">
+              Upload any PDF book (such as <em>Crime and Punishment</em>) above. Highlighting a word like <strong>elucidate</strong> automatically highlights <strong>elucidate</strong>, <strong>elucidated</strong>, <strong>elucidating</strong>, and related forms on upcoming pages.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Main 5-Step Study Flow -->
+      <div id="studyFlowContainer">
+        <header class="stepper" role="tablist" aria-label="Study steps">
+          <button class="step-tab active" data-step="1" type="button" role="tab">
+            <span class="step-num">1</span>
+            <span>Introduce</span>
+          </button>
+          <button class="step-tab" data-step="2" type="button" role="tab">
+            <span class="step-num">2</span>
+            <span>Flashcards</span>
+          </button>
+          <button class="step-tab" data-step="3" type="button" role="tab">
+            <span class="step-num">3</span>
+            <span>Write It</span>
+          </button>
+          <button class="step-tab" data-step="4" type="button" role="tab">
+            <span class="step-num">4</span>
+            <span>Questions</span>
+          </button>
+          <button class="step-tab" data-step="5" type="button" role="tab">
+            <span class="step-num">5</span>
+            <span>Reading</span>
+          </button>
+        </header>
+
+        <div class="progress-bar-wrap">
+          <div class="progress-track">
+            <div id="progressBarFill" class="progress-fill"></div>
+          </div>
+          <span id="progressText" class="progress-label">0 / 0</span>
+        </div>
+
+        <section id="studyStage" class="study-stage">
+          <!-- Dynamic content rendered by project.js -->
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div id="minWordsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="minWordsModalText">
+    <div class="modal-card">
+      <button id="closeMinWordsModalBtn" class="modal-close-btn" type="button" aria-label="Close">✕</button>
+      <p id="minWordsModalText" class="modal-message">Come on, you've got this!</p>
+    </div>
+  </div>
+
+  <div id="dblclickHighlightPopover" class="dblclick-highlight-popover hidden" role="dialog" aria-label="Highlight word">
+    <span id="dblclickWordPreview" class="dblclick-word-preview"></span>
+    <button id="dblclickHighlightBtn" class="btn btn-primary btn-sm" type="button">Highlight</button>
+  </div>
+
+  <script type="module" src="project.js"></script>
+</body>
+</html>
