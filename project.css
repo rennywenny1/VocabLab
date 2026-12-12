@@ -2203,3 +2203,10 @@ select {
     grid-template-columns: 1fr;
   }
 }
+.brand-logo {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
