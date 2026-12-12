@@ -10,7 +10,7 @@ import {
   onAuthStateChanged
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
 import {
-  initializeFirestore,
+  getFirestore,
   doc,
   getDoc,
   setDoc,
@@ -42,9 +42,7 @@ try {
   // Ignore analytics errors in restricted/offline environments
 }
 const auth = getAuth(app);
-const db = initializeFirestore(app, {
-  experimentalAutoDetectLongPolling: true
-});
+const db = getFirestore(app);
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: "select_account" });
@@ -905,58 +903,55 @@ async function turnBookPage(delta) {
   }, 250);
 }
 
-// PDF görseli çizmeden kelime ve cümleleri PDF koordinatlarıyla HTML sayfa üzerinde konumlandırır
-function buildPositionedPageTokens(textItems, viewport, pageLang) {
+// Build clickable/highlightable word boxes positioned directly over the PDF canvas
+function buildPdfOverlayBoxes(textItems, viewport, pageLang) {
   const roots = getAllHighlightedRoots();
   const familyMatchers = roots.map((r) => ({
     baseWord: r.word,
     regex: buildWordFamilyRegex(r.word, pageLang, true)
   }));
 
-  const tokens = [];
+  const boxes = [];
 
   for (const item of textItems) {
     if (!item || !item.str || !item.str.trim() || !Array.isArray(item.transform)) continue;
 
     const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
-    const fontHeight = Math.max(
-      9,
-      Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12
-    );
+    const fontHeight = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12;
     const baseLeft = tx[4];
-    const baseTop = tx[5] - fontHeight * 0.88;
-    const totalWidth = Math.max(6, (item.width || item.str.length * 6) * viewport.scale);
+    const baseTop = tx[5] - fontHeight;
+    const totalWidth = Math.max(4, (item.width || item.str.length * 6) * viewport.scale);
 
     const tokenRegex = /\S+/g;
     let m;
     while ((m = tokenRegex.exec(item.str)) !== null) {
-      const rawToken = m[0];
-      const clean = cleanSelectedTerm(rawToken);
+      const tok = m[0];
+      const clean = cleanSelectedTerm(tok);
       if (!clean) continue;
 
       const startRatio = m.index / Math.max(1, item.str.length);
-      const lenRatio = rawToken.length / Math.max(1, item.str.length);
+      const lenRatio = tok.length / Math.max(1, item.str.length);
       const x = baseLeft + startRatio * totalWidth;
       const w = Math.max(8, lenRatio * totalWidth);
+      const h = Math.max(10, fontHeight * 1.15);
 
       const isHi = familyMatchers.some((fm) => {
         fm.regex.lastIndex = 0;
         return fm.regex.test(clean);
       });
 
-      tokens.push({
+      boxes.push({
         x,
         y: baseTop,
         w,
-        fontSize: fontHeight,
-        text: rawToken,
+        h,
         word: clean,
         highlighted: isHi
       });
     }
   }
 
-  return tokens;
+  return boxes;
 }
 
 // ---------- Book Reader Dictionary & Translation Popup ----------
@@ -1177,35 +1172,25 @@ async function renderBookReaderPage() {
 
   const turnClass = pageTurnDirection === "prev" ? "turning-prev" : "turning-next";
   const pageLang = resolveWordLang(activeBookPageText.slice(0, 120), "en");
-  const pageTokens = buildPositionedPageTokens(textContent.items, viewport, pageLang);
+  const overlayBoxes = buildPdfOverlayBoxes(textContent.items, viewport, pageLang);
 
-  const maxBottom = pageTokens.reduce(
-    (acc, t) => Math.max(acc, t.y + t.fontSize * 1.4),
-    viewport.height
-  );
-  const sheetWidth = Math.round(viewport.width);
-  const sheetHeight = Math.max(Math.round(viewport.height), Math.round(maxBottom + 24));
-
-  const tokensHtml = pageTokens.length
-    ? pageTokens
-        .map(
-          (t) => `
-      <span
-        role="button"
-        tabindex="0"
-        class="book-word-token${t.highlighted ? " highlighted" : ""}"
-        style="left:${t.x.toFixed(1)}px;top:${t.y.toFixed(1)}px;min-width:${t.w.toFixed(
+  const overlayHtml = overlayBoxes
+    .map(
+      (b) => `
+      <button
+        type="button"
+        class="book-overlay-hit${b.highlighted ? " highlighted" : ""}"
+        style="left:${b.x.toFixed(1)}px;top:${b.y.toFixed(1)}px;width:${b.w.toFixed(
           1
-        )}px;font-size:${t.fontSize.toFixed(1)}px;"
-        title="${escapeHtml(t.word)} (${
-            t.highlighted ? "tap to view translation" : "press & hold to highlight"
-          })"
-        data-book-word="${escapeHtml(t.word)}"
-      >${escapeHtml(t.text)}</span>
+        )}px;height:${b.h.toFixed(1)}px;"
+        title="${escapeHtml(b.word)} (${
+          b.highlighted ? "tap to view translation" : "press & hold to highlight"
+        })"
+        data-book-word="${escapeHtml(b.word)}"
+      ></button>
     `
-        )
-        .join("")
-    : `<div class="muted-text" style="padding:28px;text-align:center;">No selectable text layer on this page.</div>`;
+    )
+    .join("");
 
   const activeHighlightsList = highlightedWords.length
     ? highlightedWords
@@ -1216,7 +1201,7 @@ async function renderBookReaderPage() {
             )}">${escapeHtml(w)} (all forms) ✕</button>`
         )
         .join("")
-    : `<span class="muted-text small-note" style="margin:0;">Press and hold any word on the page to highlight it and its forms. Tap any highlighted word once to view its translation.</span>`;
+    : `<span class="muted-text small-note" style="margin:0;">Press and hold any word on the PDF page to highlight it. Tap any highlighted word once to view its translation.</span>`;
 
   bookReaderStageEl.innerHTML = `
     <div class="book-reader-sheet ${turnClass}">
@@ -1235,13 +1220,12 @@ async function renderBookReaderPage() {
         </div>
       </div>
 
-      <div class="book-page-viewport">
-        <div
-          class="book-page-sheet"
-          id="bookPageSheet"
-          style="width:${sheetWidth}px;height:${sheetHeight}px;"
-        >
-          ${tokensHtml}
+      <div class="book-canvas-wrap">
+        <div class="book-stage-box" style="width:${Math.round(viewport.width)}px;height:${Math.round(
+          viewport.height
+        )}px;">
+          <canvas id="bookPdfCanvas"></canvas>
+          <div class="book-pdf-overlay" id="bookPdfOverlay">${overlayHtml}</div>
         </div>
       </div>
 
@@ -1252,25 +1236,35 @@ async function renderBookReaderPage() {
     </div>
   `;
 
+  const canvas = document.getElementById("bookPdfCanvas");
+  if (canvas) {
+    canvas.width = Math.round(viewport.width);
+    canvas.height = Math.round(viewport.height);
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      await page.render({ canvasContext: ctx, viewport }).promise;
+    }
+  }
+
   document.getElementById("prevBookPageBtn")?.addEventListener("click", () => turnBookPage(-1));
   document.getElementById("nextBookPageBtn")?.addEventListener("click", () => turnBookPage(1));
 
-  bookReaderStageEl.querySelectorAll("[data-book-word]").forEach((el) => {
+  bookReaderStageEl.querySelectorAll("[data-book-word]").forEach((btn) => {
     let holdTimer = null;
     let startX = 0;
     let startY = 0;
     let didHold = false;
 
-    const openPopupForWord = (targetEl, wordText, wordLang) => {
-      const rect = targetEl.getBoundingClientRect();
+    const openPopupForWord = (targetBtn, wordText, wordLang) => {
+      const rect = targetBtn.getBoundingClientRect();
       showBookWordPopup(wordText, wordLang, rect);
     };
 
     const handleHoldComplete = () => {
-      const clean = cleanSelectedTerm(el.dataset.bookWord);
+      const clean = cleanSelectedTerm(btn.dataset.bookWord);
       if (!clean) return;
       const resolvedLang = resolveWordLang(clean, pageLang);
-      const fallbackRect = el.getBoundingClientRect();
+      const fallbackRect = btn.getBoundingClientRect();
 
       if (!isWordCrossPageHighlighted(clean)) {
         onWordHighlighted({
@@ -1281,9 +1275,9 @@ async function renderBookReaderPage() {
         });
       }
 
-      const refreshedEl =
-        bookReaderStageEl?.querySelector(`[data-book-word="${CSS.escape(clean)}"]`) || el;
-      const rect = refreshedEl.getBoundingClientRect();
+      const refreshedBtn =
+        bookReaderStageEl?.querySelector(`[data-book-word="${CSS.escape(clean)}"]`) || btn;
+      const rect = refreshedBtn.getBoundingClientRect();
       showBookWordPopup(
         clean,
         resolvedLang,
@@ -1298,7 +1292,7 @@ async function renderBookReaderPage() {
       }
     };
 
-    el.addEventListener("pointerdown", (e) => {
+    btn.addEventListener("pointerdown", (e) => {
       if (e.pointerType === "mouse" && e.button !== 0) return;
       didHold = false;
       startX = e.clientX;
@@ -1313,42 +1307,35 @@ async function renderBookReaderPage() {
       }, 450);
     });
 
-    el.addEventListener("pointermove", (e) => {
+    btn.addEventListener("pointermove", (e) => {
       if (!holdTimer) return;
       if (Math.hypot(e.clientX - startX, e.clientY - startY) > 8) {
         cancelHold();
       }
     });
 
-    el.addEventListener("pointerup", cancelHold);
-    el.addEventListener("pointercancel", cancelHold);
-    el.addEventListener("pointerleave", cancelHold);
+    btn.addEventListener("pointerup", cancelHold);
+    btn.addEventListener("pointercancel", cancelHold);
+    btn.addEventListener("pointerleave", cancelHold);
 
-    el.addEventListener("contextmenu", (e) => {
+    btn.addEventListener("contextmenu", (e) => {
       e.preventDefault();
     });
 
-    el.addEventListener("click", (e) => {
+    btn.addEventListener("click", (e) => {
       if (didHold) {
         didHold = false;
         e.preventDefault();
         return;
       }
 
-      const clean = cleanSelectedTerm(el.dataset.bookWord);
+      const clean = cleanSelectedTerm(btn.dataset.bookWord);
       if (!clean) return;
 
       // Single tap works ONLY on already-highlighted words; unhighlighted words ignore taps
-      if (el.classList.contains("highlighted") || isWordCrossPageHighlighted(clean)) {
+      if (btn.classList.contains("highlighted") || isWordCrossPageHighlighted(clean)) {
         const resolvedLang = resolveWordLang(clean, pageLang);
-        openPopupForWord(el, clean, resolvedLang);
-      }
-    });
-
-    el.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        handleHoldComplete();
+        openPopupForWord(btn, clean, resolvedLang);
       }
     });
   });
@@ -2225,13 +2212,9 @@ async function saveUserData(uid) {
     );
     setAuthStatus("Synced to cloud.");
   } catch (error) {
-    console.warn("Firestore save failed:", error);
-    const code = error?.code || "";
-    if (code === "unavailable" || !navigator.onLine) {
-      setAuthStatus("Offline — saved locally.");
-    } else {
-      setAuthStatus(`Cloud sync paused (${code || error.message}). Saved locally.`, true);
-    }
+    console.error("Firestore save failed:", error);
+    const reason = error?.code ? `${error.code}` : error.message;
+    setAuthStatus(`Cloud sync failed (${reason}). Saved locally.`, true);
   }
 }
 
@@ -2250,13 +2233,8 @@ async function loadOrCreateUserData(uid) {
     await setDoc(userRef, defaultData);
     return { data: defaultData, created: true, failed: false };
   } catch (error) {
-    console.warn("Firestore load/create failed:", error);
-    const code = error?.code || "";
-    if (code === "unavailable" || !navigator.onLine) {
-      setAuthStatus("Offline — using local data.");
-    } else {
-      setAuthStatus(`Could not reach cloud storage (${code || error.message}).`, true);
-    }
+    console.error("Firestore load/create failed:", error);
+    setAuthStatus(`Could not reach cloud storage (${error?.code || error.message}).`, true);
     return { data: null, created: false, failed: true };
   }
 }
@@ -6147,3 +6125,415 @@ function renderStep5(words) {
 
       ${
         !hasAiRoute
+          ? `<div class="reading-notice">
+              <span>Configure <strong>AI_PROXY_URL</strong> or enter a local Gemini API key in the <strong>☰ AI Setup</strong> menu to generate passages.</span>
+              <button id="focusApiKeyBtn" class="btn btn-secondary btn-sm" type="button">Open AI Setup</button>
+            </div>`
+          : ""
+      }
+
+      ${
+        isStale
+          ? `<div class="reading-notice">
+              <span>Today's word queue changed after this passage was generated.</span>
+              <button id="regenStaleBtn" class="btn btn-secondary btn-sm" type="button">Update Passage</button>
+            </div>`
+          : ""
+      }
+
+      ${
+        state.readingError
+          ? `<div class="write-feedback feedback-wrong" style="margin-top:0;">${escapeHtml(
+              state.readingError
+            )}</div>`
+          : ""
+      }
+    </div>
+
+    ${lookupBarHtml}
+
+    ${
+      passage && analysis
+        ? `
+          <article class="reading-article-card">
+            <div class="reading-article-header">
+              <div class="reading-badges">
+                <span class="queue-pill new">${escapeHtml(passageBadgeText)}</span>
+                <span class="lang-pill">${escapeHtml(passage.languageName || "English")}</span>
+                <span class="schedule-pill">${passage.wordCount} words</span>
+                ${
+                  passage.modelUsed
+                    ? `<span class="schedule-pill">${escapeHtml(passage.modelUsed)}</span>`
+                    : ""
+                }
+              </div>
+              <h2 class="reading-title">${escapeHtml(passage.title)}</h2>
+            </div>
+
+            <div class="reading-body ${state.hideReadingHighlights ? "highlights-hidden" : ""}">
+              ${analysis.highlightedParagraphs.map((p) => `<p>${p}</p>`).join("")}
+            </div>
+          </article>
+
+          ${renderPassageQuizCard(passage)}
+
+          <div class="usage-tracker-card">
+            <div class="usage-tracker-header">
+              <span class="section-label" style="margin:0;">Daily Word Tracker (Click any word for definition, translation &amp; Highlights)</span>
+              <span class="schedule-pill">${coveredCount} / ${words.length} covered</span>
+            </div>
+            <div class="usage-chips">
+              ${words
+                .map((w) => {
+                  const count = analysis.counts[w.id] || 0;
+                  const cls = count >= 2 ? "ok" : count === 1 ? "low" : "missing";
+                  return `
+                    <button type="button" class="usage-chip ${cls}" data-chip-word-id="${escapeHtml(
+                    w.id
+                  )}">
+                      <span>${escapeHtml(w.word)}</span>
+                      <span class="usage-count">×${count}</span>
+                    </button>
+                  `;
+                })
+                .join("")}
+            </div>
+          </div>
+        `
+        : `
+          <div class="study-card empty-state">
+            <h3>Contextual Reading Practice</h3>
+            <p class="muted-text">
+              Generate a level-matched passage (${escapeHtml(
+                activePreset.targetRange
+              )}) weaving all <strong>${words.length}</strong> of today's daily words into natural context. Highlight any word while reading to save it to your language Highlights deck and tick it to study.
+            </p>
+          </div>
+        `
+    }
+
+    <div class="nav-controls">
+      <button id="backToStep4Btn" class="btn btn-ghost" type="button">← Back to Step 4</button>
+      <div class="nav-right">
+        <button id="restartStep1Btn" class="btn btn-primary" type="button">Restart from Step 1</button>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("readingStyleSelect")?.addEventListener("change", (e) => {
+    state.readingStyle = e.target.value;
+    renderStudyStage();
+  });
+
+  document.getElementById("readingTopicInput")?.addEventListener("input", (e) => {
+    state.readingTopic = e.target.value;
+  });
+
+  document.getElementById("readingLangSelect")?.addEventListener("change", (e) => {
+    state.readingLangOverride = e.target.value;
+    const nextLang =
+      state.readingLangOverride && state.readingLangOverride !== "auto"
+        ? state.readingLangOverride
+        : dominantLang;
+    if (nextLang !== "en" && state.readingStyle === "sat") {
+      state.readingStyle = "scientific";
+    }
+    renderStudyStage();
+  });
+
+  document.getElementById("generateReadingBtn")?.addEventListener("click", generateReadingPassage);
+  document.getElementById("regenStaleBtn")?.addEventListener("click", generateReadingPassage);
+
+  document.getElementById("toggleHighlightsBtn")?.addEventListener("click", () => {
+    state.hideReadingHighlights = !state.hideReadingHighlights;
+    renderStudyStage();
+  });
+
+  document.getElementById("focusApiKeyBtn")?.addEventListener("click", () => {
+    setNavDrawerOpen(true);
+    setTimeout(() => {
+      geminiApiKeyInput?.scrollIntoView({ behavior: "smooth", block: "center" });
+      geminiApiKeyInput?.focus();
+    }, 180);
+  });
+
+  document.getElementById("lookupSpeakBtn")?.addEventListener("click", () => {
+    if (selectedWord) speakWord(selectedWord.word, selectedWord.fileLang);
+  });
+
+  document.getElementById("lookupTranslateBtn")?.addEventListener("click", () => {
+    if (selectedWord) fetchLookupWordTranslation(selectedWord);
+  });
+
+  document.getElementById("lookupSaveHighlightBtn")?.addEventListener("click", () => {
+    if (!selectedWord) return;
+    if (isSelectedInHighlights) {
+      removeCrossPageHighlight(selectedWord.word);
+      setUploadStatus(
+        `Removed "${selectedWord.word}" from Highlights (${getLangName(selectedWordLang)}).`
+      );
+    } else {
+      const saved = saveWordToLanguageHighlightsDeck(selectedWord.word, selectedWordLang, {
+        checkDeck: true
+      });
+      if (saved) {
+        state.selectedReadingWordId = saved.wordObj.id;
+        renderStudyStage();
+        setUploadStatus(
+          `Saved "${selectedWord.word}" to Highlights (${getLangName(selectedWordLang)}) — checked for study.`
+        );
+      }
+    }
+  });
+
+  document.getElementById("closeLookupBtn")?.addEventListener("click", () => {
+    state.selectedReadingWordId = null;
+    renderStudyStage();
+  });
+
+  const handleStep5WordSelection = (wordId) => {
+    state.selectedReadingWordId = wordId;
+    renderStudyStage();
+    const target = findStep5LookupWord(wordId, words);
+    const activeTargetLang = state.settings.targetLang || "tr";
+    const needsTrans =
+      target &&
+      (!target.turkish || (target.turkishLang && target.turkishLang !== activeTargetLang));
+    if (needsTrans && state.lookupTranslatingId !== target.id) {
+      fetchLookupWordTranslation(target);
+    }
+  };
+
+  studyStageEl.querySelectorAll(".reading-highlight").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 1) return;
+      handleStep5WordSelection(btn.dataset.readingWordId);
+    });
+  });
+
+  studyStageEl.querySelectorAll(".usage-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const targetId = chip.dataset.chipWordId;
+      handleStep5WordSelection(targetId);
+      const firstHit = studyStageEl.querySelector(
+        `.reading-highlight[data-reading-word-id="${CSS.escape(targetId)}"]`
+      );
+      if (firstHit) {
+        firstHit.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
+  });
+
+  document
+    .getElementById("generateQuizBtn")
+    ?.addEventListener("click", generatePassageComprehensionQuiz);
+
+  studyStageEl.querySelectorAll("[data-quiz-q]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!passage) return;
+      const qIdx = Number(btn.dataset.quizQ);
+      const optIdx = Number(btn.dataset.quizOpt);
+      if (!Number.isInteger(qIdx) || !Number.isInteger(optIdx)) return;
+
+      if (!passage.quizAnswers || typeof passage.quizAnswers !== "object") {
+        passage.quizAnswers = {};
+      }
+      if (Number.isInteger(passage.quizAnswers[qIdx])) return;
+
+      passage.quizAnswers[qIdx] = optIdx;
+      saveState();
+      renderStudyStage();
+    });
+  });
+
+  document.getElementById("backToStep4Btn")?.addEventListener("click", () => switchStep(4));
+  document.getElementById("restartStep1Btn")?.addEventListener("click", () => switchStep(1));
+}
+
+function normalizeChoiceCasing(choice) {
+  const clean = String(choice || "").trim();
+  if (!clean) return "";
+  if (/^[\p{Lu}]{2,4}$/u.test(clean)) return clean;
+  return clean.toLowerCase();
+}
+
+function buildSatOptions(targetWordObj, wordPool, todayWords = []) {
+  const distractors = [];
+  const seenLower = new Set();
+  const targetLower = targetWordObj.word.normalize("NFC").toLowerCase();
+  const targetLang = resolveWordLang(targetWordObj.word, targetWordObj.fileLang);
+
+  const addCandidate = (rawWord) => {
+    if (distractors.length >= 3) return false;
+    const trimmed = String(rawWord || "").trim();
+    if (!trimmed) return false;
+    const normKey = trimmed.normalize("NFC").toLowerCase();
+    if (normKey === targetLower || seenLower.has(normKey)) return false;
+    seenLower.add(normKey);
+    distractors.push(trimmed);
+    return true;
+  };
+
+  const todaySameLang = shuffleArray(
+    (Array.isArray(todayWords) ? todayWords : []).filter(
+      (item) =>
+        item.word.normalize("NFC").toLowerCase() !== targetLower &&
+        resolveWordLang(item.word, item.fileLang) === targetLang
+    )
+  );
+
+  for (const item of todaySameLang) {
+    if (distractors.length >= 3) break;
+    if (targetWordObj.pos && item.pos && item.pos === targetWordObj.pos) {
+      addCandidate(item.word);
+    }
+  }
+
+  for (const item of todaySameLang) {
+    if (distractors.length >= 3) break;
+    addCandidate(item.word);
+  }
+
+  if (distractors.length < 2) {
+    for (const item of shuffleArray(Array.isArray(todayWords) ? todayWords : [])) {
+      if (distractors.length >= 3) break;
+      addCandidate(item.word);
+    }
+  }
+
+  const sameLangPool = shuffleArray(
+    (Array.isArray(wordPool) ? wordPool : []).filter(
+      (item) =>
+        item.word.normalize("NFC").toLowerCase() !== targetLower &&
+        resolveWordLang(item.word, item.fileLang) === targetLang
+    )
+  );
+  for (const item of sameLangPool) {
+    if (distractors.length >= 3) break;
+    addCandidate(item.word);
+  }
+
+  for (const w of shuffleArray(FALLBACK_DISTRACTORS)) {
+    if (distractors.length >= 3) break;
+    if (targetLang === "en") addCandidate(w);
+  }
+
+  return shuffleArray([targetWordObj.word, ...distractors.slice(0, 3)]).map(normalizeChoiceCasing);
+}
+
+// ---------- Shared Navigation Bar ----------
+function renderNavBar(total, endLabel) {
+  const isLast = state.currentIndex === total - 1;
+  return `
+    <div class="nav-controls">
+      <button id="prevBtn" class="btn btn-ghost" type="button" ${
+        state.currentIndex === 0 ? "disabled" : ""
+      }>
+        ← Previous
+      </button>
+      <div class="nav-right">
+        <button id="nextBtn" class="btn btn-primary" type="button">
+          ${isLast ? endLabel : "Next Word →"}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function bindNavButtons() {
+  document.getElementById("prevBtn")?.addEventListener("click", prevCard);
+  document.getElementById("nextBtn")?.addEventListener("click", nextCard);
+}
+
+// ---------- Unicode-Safe Matching & Utilities ----------
+function buildWordMatchRegex(word, langCode = "en", globalFlag = false) {
+  const escaped = escapeRegex(String(word || "").trim());
+  const flags = globalFlag ? "giu" : "iu";
+
+  if (langCode === "ko" || langCode === "ja" || langCode === "zh") {
+    return new RegExp(`(${escaped})`, flags);
+  }
+
+  const chars = Array.from(word.trim());
+  if (chars.length >= 4 && !word.includes(" ")) {
+    return new RegExp(
+      `(?<![\\p{L}\\p{M}])(${escaped}[\\p{L}\\p{M}]{0,4})(?![\\p{L}\\p{M}])`,
+      flags
+    );
+  }
+
+  return new RegExp(`(?<![\\p{L}\\p{M}])(${escaped})(?![\\p{L}\\p{M}])`, flags);
+}
+
+function highlightTargetWord(sentence, word, langCode = "en") {
+  const safeSentence = escapeHtml(sentence);
+  const savedTerms = getAllHighlightedTermsLower();
+  const targetLower = String(word || "").normalize("NFC").toLowerCase();
+
+  const termsToWrap = new Map();
+  termsToWrap.set(targetLower, "highlight-word");
+  for (const hlTerm of savedTerms) {
+    if (!termsToWrap.has(hlTerm)) {
+      termsToWrap.set(hlTerm, "teal-user-highlight");
+    }
+  }
+
+  const ordered = Array.from(termsToWrap.entries()).sort((a, b) => b[0].length - a[0].length);
+  const matchers = ordered.map(([termStr, clsName]) => ({
+    clsName,
+    regex: buildWordMatchRegex(termStr, langCode, true)
+  }));
+
+  const spans = [];
+  for (const { clsName, regex } of matchers) {
+    regex.lastIndex = 0;
+    let m;
+    while ((m = regex.exec(safeSentence)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      const overlaps = spans.some((s) => !(end <= s.start || start >= s.end));
+      if (!overlaps) {
+        spans.push({ start, end, text: m[0], clsName });
+      }
+      if (m[0].length === 0) regex.lastIndex++;
+    }
+  }
+
+  spans.sort((a, b) => a.start - b.start);
+
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    out += safeSentence.slice(cursor, span.start);
+    out += `<span class="${span.clsName}">${span.text}</span>`;
+    cursor = span.end;
+  }
+  out += safeSentence.slice(cursor);
+  return out;
+}
+
+function shuffleArray(arr) {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function escapeRegex(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Launch app
+init();
