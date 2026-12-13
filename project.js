@@ -2562,7 +2562,7 @@ function base64ToBlob(base64Data, mimeType = "audio/wav") {
   return new Blob([bytes], { type: mimeType });
 }
 
-async function synthesizeGeminiAudio(cleanText, langCode, kind = "word") {
+async function synthesizeGeminiAudio(cleanText, langCode) {
   const apiKey = (state.settings.geminiApiKey || "").trim();
   if (!apiKey) return null;
 
@@ -2582,12 +2582,6 @@ async function synthesizeGeminiAudio(cleanText, langCode, kind = "word") {
     speechConfig.languageCode = LANGUAGES[langCode].bcp47;
   }
 
-  const langName = getLangName(langCode);
-  const promptText =
-    kind === "word"
-      ? `Pronounce this ${langName} vocabulary word clearly like a native speaker, saying only the word itself: ${cleanText}`
-      : `Read this ${langName} sentence naturally with authentic native pronunciation and pacing: ${cleanText}`;
-
   for (const model of modelsToTry) {
     try {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
@@ -2601,7 +2595,7 @@ async function synthesizeGeminiAudio(cleanText, langCode, kind = "word") {
           contents: [
             {
               role: "user",
-              parts: [{ text: promptText }]
+              parts: [{ text: cleanText }]
             }
           ],
           generationConfig: {
@@ -2642,7 +2636,7 @@ function getOrFetchAiAudioUrl(cleanText, langCode, kind = "word") {
   const existingInflight = inflightAiAudio.get(cacheKey);
   if (existingInflight) return existingInflight;
 
-  const promise = synthesizeGeminiAudio(cleanText, langCode, kind)
+  const promise = synthesizeGeminiAudio(cleanText, langCode)
     .then((url) => {
       if (url) {
         aiAudioCache.set(cacheKey, url);
