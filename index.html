@@ -61,16 +61,16 @@
     </section>
 
     <section class="panel drawer-panel">
-      <h2>AI Setup</h2>
+      <h2>AI Setup &amp; Native Audio</h2>
       <p class="muted-text small-note">
-        AI calls route through your configured serverless endpoint when set, with optional local key fallback for testing.
+        Powers native Gemini AI pronunciation for all words &amp; sentences, SAT/context questions, and AI reading passages.
       </p>
       <div class="api-key-row">
         <input
           type="password"
           id="geminiApiKeyInput"
           class="text-input"
-          placeholder="Optional local Gemini API key..."
+          placeholder="Paste your Gemini API key..."
           autocomplete="off"
         />
         <button id="toggleApiKeyBtn" class="btn btn-ghost btn-sm" type="button" title="Show or hide key">Show</button>
@@ -183,7 +183,7 @@
           <span id="highlightsCountBadge" class="badge">0 words</span>
         </div>
         <div id="highlightsFileList" class="file-list">
-          <p class="muted-text small-note">Hold and drag across any word while studying or reading a book to highlight and save it.</p>
+          <p class="muted-text small-note">Hold and drag across any word while studying or press &amp; hold in a book to highlight and save it.</p>
         </div>
       </section>
 
@@ -323,7 +323,7 @@
         <div id="bookUploadBox" class="upload-box" role="button" tabindex="0">
           <span class="upload-icon">+</span>
           <span>Click or drop a PDF book to read</span>
-          <small>Stored locally in IndexedDB • Highlighted words and all their forms stay highlighted across upcoming pages</small>
+          <small>Press &amp; hold any word to highlight across pages • Tap any highlighted word for instant translation &amp; native AI pronunciation</small>
         </div>
         <input type="file" id="bookPdfInput" accept=".pdf,application/pdf" style="display:none;" />
 
