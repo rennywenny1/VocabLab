@@ -99,17 +99,19 @@ const GEMINI_FREE_MODELS = [
   "gemini-2.0-flash"
 ];
 
+// Fastest low-latency Gemini TTS models for native pronunciation of words & sentences
 const GEMINI_TTS_MODELS = [
-  "gemini-2.5-flash-preview-tts",
-  "gemini-2.0-flash"
+  "gemini-3.8-flash-lite-tts",
+  "gemini-3.8-flash-tts",
+  "gemini-2.5-flash-tts"
 ];
 
 let cachedWorkingGeminiModel = null;
 let cachedWorkingTtsModel = null;
 
-// Session-only in-memory cache for Gemini sentence audio object URLs
-const sentenceAudioCache = new Map();
-const inflightSentenceAudio = new Set();
+// Session-only in-memory cache & background prefetch tracking for Gemini native TTS audio
+const aiAudioCache = new Map();
+const inflightAiAudio = new Map();
 
 const LANGUAGES = {
   auto: { name: "Auto-detect", bcp47: "en-US", tts: "en" },
@@ -1048,6 +1050,9 @@ async function showBookWordPopup(word, wordLang, anchorRect) {
   const { wordObj } = findWordInHighlightsDeck(word, wordLang);
   const details = wordObj || findExistingWordDetails(word, wordLang);
 
+  // Prefetch native Gemini pronunciation for this popup word immediately
+  prefetchAiPronunciation(word, wordLang, "word");
+
   const pop = document.createElement("div");
   pop.className = "book-translation-popover";
   pop.setAttribute("role", "dialog");
@@ -1080,7 +1085,7 @@ async function showBookWordPopup(word, wordLang, anchorRect) {
       </div>
 
       <div class="book-pop-ipa-row">
-        <button type="button" class="book-pop-mini-speak" data-speak-pop-word title="Pronounce word">🔊</button>
+        <button type="button" class="book-pop-mini-speak" data-speak-pop-word title="Pronounce word with Gemini AI">🔊</button>
         <span>${escapeHtml(ipaText || getLangName(wordLang))}</span>
       </div>
 
@@ -1092,7 +1097,7 @@ async function showBookWordPopup(word, wordLang, anchorRect) {
         defText
           ? `<div class="book-pop-def-row">
               <p class="book-pop-def">${escapeHtml(defText)}</p>
-              <button type="button" class="book-pop-mini-speak" data-speak-pop-def title="Read definition">🔊</button>
+              <button type="button" class="book-pop-mini-speak" data-speak-pop-def title="Read definition with Gemini AI">🔊</button>
             </div>`
           : ""
       }
@@ -1113,12 +1118,14 @@ async function showBookWordPopup(word, wordLang, anchorRect) {
       hideBookTranslationPopover();
     });
 
-    pop.querySelector("[data-speak-pop-word]")?.addEventListener("click", () => {
-      speakWord(word, wordLang);
+    const popWordSpeakBtn = pop.querySelector("[data-speak-pop-word]");
+    popWordSpeakBtn?.addEventListener("click", () => {
+      speakWord(word, wordLang, popWordSpeakBtn);
     });
 
-    pop.querySelector("[data-speak-pop-def]")?.addEventListener("click", () => {
-      if (defText) speakSentence(defText, "en");
+    const popDefSpeakBtn = pop.querySelector("[data-speak-pop-def]");
+    popDefSpeakBtn?.addEventListener("click", () => {
+      if (defText) speakSentence(defText, "en", popDefSpeakBtn);
     });
 
     pop.querySelectorAll("[data-pop-diff]").forEach((pill) => {
@@ -1276,7 +1283,9 @@ async function renderBookReaderPage() {
       }
 
       const refreshedBtn =
-        bookReaderStageEl?.querySelector(`[data-book-word="${CSS.escape(clean)}"]`) || btn;
+        Array.from(bookReaderStageEl?.querySelectorAll("[data-book-word]") || []).find(
+          (el) => cleanSelectedTerm(el.dataset.bookWord) === clean
+        ) || btn;
       const rect = refreshedBtn.getBoundingClientRect();
       showBookWordPopup(
         clean,
@@ -2105,19 +2114,19 @@ async function signInWithGoogle() {
   }
 }
 
-function clearSentenceAudioCache() {
-  for (const url of sentenceAudioCache.values()) {
+function clearAiAudioCache() {
+  for (const url of aiAudioCache.values()) {
     try {
       URL.revokeObjectURL(url);
     } catch (_) {}
   }
-  sentenceAudioCache.clear();
-  inflightSentenceAudio.clear();
+  aiAudioCache.clear();
+  inflightAiAudio.clear();
 }
 
 function clearLocalWorkspace() {
   stopSocialLoops();
-  clearSentenceAudioCache();
+  clearAiAudioCache();
   hideSelectionPopover();
   hideBookTranslationPopover(true);
   friendProfilesCache = [];
@@ -2260,7 +2269,11 @@ function syncSettingsInputs() {
   if (targetLangSelect) targetLangSelect.value = state.settings.targetLang || "tr";
   if (geminiApiKeyInput) geminiApiKeyInput.value = state.settings.geminiApiKey || "";
   if (state.settings.geminiApiKey) {
-    setApiKeyStatus(currentUser ? "API key saved & synced." : "API key saved locally.");
+    setApiKeyStatus(
+      currentUser
+        ? "API key saved & synced (Gemini native audio active)."
+        : "API key saved locally (Gemini native audio active)."
+    );
   } else {
     setApiKeyStatus("");
   }
@@ -2413,7 +2426,7 @@ function formatDueLabel(dueDate) {
   return `Next review: in ${diffDays} days (${dueDate})`;
 }
 
-// ---------- Multi-Language Helpers, Single-Word Audio & Gemini Sentence Audio ----------
+// ---------- Multi-Language Helpers & Fast Gemini Native AI Pronunciation ----------
 function loadSpeechVoices() {
   if (!("speechSynthesis" in window)) return;
   availableVoices = window.speechSynthesis.getVoices() || [];
@@ -2450,10 +2463,6 @@ function getLangName(code) {
 
 function getLangBcp47(code) {
   return LANGUAGES[code]?.bcp47 || "en-US";
-}
-
-function getLangTtsCode(code) {
-  return LANGUAGES[code]?.tts || "en";
 }
 
 function getDominantActiveLanguage(words) {
@@ -2502,10 +2511,10 @@ function stopCurrentPlayback() {
   }
 }
 
-function speakWithBrowserFallback(wordText, langCode) {
+function speakWithBrowserFallback(text, langCode) {
   if (!("speechSynthesis" in window)) return;
   window.speechSynthesis.cancel();
-  const utter = new SpeechSynthesisUtterance(wordText);
+  const utter = new SpeechSynthesisUtterance(text);
   utter.lang = getLangBcp47(langCode);
   const voice = findBestVoice(langCode);
   if (voice) utter.voice = voice;
@@ -2516,7 +2525,6 @@ function playAudioUrl(url, onFallback) {
   stopCurrentPlayback();
 
   const audio = document.createElement("audio");
-  audio.setAttribute("referrerpolicy", "no-referrer");
   audio.preload = "auto";
   audio.src = url;
   activeTtsAudio = audio;
@@ -2544,23 +2552,6 @@ function playAudioUrl(url, onFallback) {
   }
 }
 
-function speakWord(wordText, fileLang = "en") {
-  const cleanText = String(wordText || "").trim();
-  if (!cleanText) return;
-
-  const langCode = resolveWordLang(cleanText, fileLang);
-  const ttsLang = getLangTtsCode(langCode);
-
-  stopCurrentPlayback();
-
-  const ttsUrl =
-    `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(
-      ttsLang
-    )}&q=${encodeURIComponent(cleanText)}`;
-
-  playAudioUrl(ttsUrl, () => speakWithBrowserFallback(cleanText, langCode));
-}
-
 function base64ToBlob(base64Data, mimeType = "audio/wav") {
   const binary = atob(base64Data);
   const len = binary.length;
@@ -2571,7 +2562,10 @@ function base64ToBlob(base64Data, mimeType = "audio/wav") {
   return new Blob([bytes], { type: mimeType });
 }
 
-async function synthesizeGeminiSentenceAudio(sentenceText, langCode, apiKey) {
+async function synthesizeGeminiAudio(cleanText, langCode, kind = "word") {
+  const apiKey = (state.settings.geminiApiKey || "").trim();
+  if (!apiKey) return null;
+
   const modelsToTry = cachedWorkingTtsModel
     ? [cachedWorkingTtsModel, ...GEMINI_TTS_MODELS.filter((m) => m !== cachedWorkingTtsModel)]
     : GEMINI_TTS_MODELS;
@@ -2588,6 +2582,12 @@ async function synthesizeGeminiSentenceAudio(sentenceText, langCode, apiKey) {
     speechConfig.languageCode = LANGUAGES[langCode].bcp47;
   }
 
+  const langName = getLangName(langCode);
+  const promptText =
+    kind === "word"
+      ? `Pronounce this ${langName} vocabulary word clearly like a native speaker, saying only the word itself: ${cleanText}`
+      : `Read this ${langName} sentence naturally with authentic native pronunciation and pacing: ${cleanText}`;
+
   for (const model of modelsToTry) {
     try {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
@@ -2601,7 +2601,7 @@ async function synthesizeGeminiSentenceAudio(sentenceText, langCode, apiKey) {
           contents: [
             {
               role: "user",
-              parts: [{ text: sentenceText }]
+              parts: [{ text: promptText }]
             }
           ],
           generationConfig: {
@@ -2634,8 +2634,43 @@ async function synthesizeGeminiSentenceAudio(sentenceText, langCode, apiKey) {
   return null;
 }
 
-async function speakSentence(sentenceText, fileLang = "en", buttonEl = null) {
-  const cleanText = String(sentenceText || "").trim();
+function getOrFetchAiAudioUrl(cleanText, langCode, kind = "word") {
+  const cacheKey = `${kind}::${langCode}::${cleanText}`;
+  const cachedUrl = aiAudioCache.get(cacheKey);
+  if (cachedUrl) return Promise.resolve(cachedUrl);
+
+  const existingInflight = inflightAiAudio.get(cacheKey);
+  if (existingInflight) return existingInflight;
+
+  const promise = synthesizeGeminiAudio(cleanText, langCode, kind)
+    .then((url) => {
+      if (url) {
+        aiAudioCache.set(cacheKey, url);
+      }
+      return url;
+    })
+    .catch(() => null)
+    .finally(() => {
+      inflightAiAudio.delete(cacheKey);
+    });
+
+  inflightAiAudio.set(cacheKey, promise);
+  return promise;
+}
+
+// Silently pre-warms native Gemini audio in the background so 🔊 clicks play with 0ms delay
+function prefetchAiPronunciation(rawText, fileLang = "en", kind = "word") {
+  const cleanText = String(rawText || "").trim();
+  if (!cleanText) return;
+  const apiKey = (state.settings.geminiApiKey || "").trim();
+  if (!apiKey) return;
+
+  const langCode = resolveWordLang(cleanText, fileLang);
+  getOrFetchAiAudioUrl(cleanText, langCode, kind);
+}
+
+async function speakWithGeminiAi(rawText, fileLang = "en", kind = "word", buttonEl = null) {
+  const cleanText = String(rawText || "").trim();
   if (!cleanText) return;
 
   const langCode = resolveWordLang(cleanText, fileLang);
@@ -2648,27 +2683,24 @@ async function speakSentence(sentenceText, fileLang = "en", buttonEl = null) {
     return;
   }
 
-  const cacheKey = `${langCode}::${cleanText}`;
-  const cachedUrl = sentenceAudioCache.get(cacheKey);
+  const cacheKey = `${kind}::${langCode}::${cleanText}`;
+  const cachedUrl = aiAudioCache.get(cacheKey);
   if (cachedUrl) {
     playAudioUrl(cachedUrl, () => speakWithBrowserFallback(cleanText, langCode));
     return;
   }
 
-  if (inflightSentenceAudio.has(cacheKey)) return;
-  inflightSentenceAudio.add(cacheKey);
-
   const prevTitle = buttonEl?.title || "";
   if (buttonEl) {
     buttonEl.disabled = true;
-    buttonEl.title = "Generating natural voice...";
+    buttonEl.classList.add("is-loading");
+    buttonEl.title = "Generating Gemini native audio...";
   }
 
   try {
-    const audioUrl = await synthesizeGeminiSentenceAudio(cleanText, langCode, apiKey);
+    const audioUrl = await getOrFetchAiAudioUrl(cleanText, langCode, kind);
     stopCurrentPlayback();
     if (audioUrl) {
-      sentenceAudioCache.set(cacheKey, audioUrl);
       playAudioUrl(audioUrl, () => speakWithBrowserFallback(cleanText, langCode));
     } else {
       speakWithBrowserFallback(cleanText, langCode);
@@ -2677,12 +2709,21 @@ async function speakSentence(sentenceText, fileLang = "en", buttonEl = null) {
     stopCurrentPlayback();
     speakWithBrowserFallback(cleanText, langCode);
   } finally {
-    inflightSentenceAudio.delete(cacheKey);
     if (buttonEl) {
       buttonEl.disabled = false;
-      buttonEl.title = prevTitle || "Pronounce sentence";
+      buttonEl.classList.remove("is-loading");
+      buttonEl.title =
+        prevTitle || (kind === "word" ? "Pronounce word with Gemini AI" : "Pronounce sentence with Gemini AI");
     }
   }
+}
+
+function speakWord(wordText, fileLang = "en", buttonEl = null) {
+  return speakWithGeminiAi(wordText, fileLang, "word", buttonEl);
+}
+
+function speakSentence(sentenceText, fileLang = "en", buttonEl = null) {
+  return speakWithGeminiAi(sentenceText, fileLang, "sentence", buttonEl);
 }
 
 // ---------- SRS Data Model & Anti-Yığılma Scheduling ----------
@@ -2826,6 +2867,7 @@ function init() {
   listSavedBooksFromDb()
     .then(async (books) => {
       loadedBooksMeta = books;
+      renderSavedBooksBar();
       if (books.length && !activeBookRecord) {
         await openBookInReader(books[0].id, books[0].currentPage || 1);
       }
@@ -3296,9 +3338,14 @@ function bindEvents() {
     state.settings.geminiApiKey = key;
     cachedWorkingGeminiModel = null;
     cachedWorkingTtsModel = null;
+    clearAiAudioCache();
     saveState();
     if (key) {
-      setApiKeyStatus(currentUser ? "API key saved & synced." : "API key saved locally.");
+      setApiKeyStatus(
+        currentUser
+          ? "API key saved & synced (Gemini native audio active)."
+          : "API key saved locally (Gemini native audio active)."
+      );
     } else {
       setApiKeyStatus("API key cleared.");
     }
@@ -3315,6 +3362,7 @@ function bindEvents() {
     state.settings.geminiApiKey = "";
     cachedWorkingGeminiModel = null;
     cachedWorkingTtsModel = null;
+    clearAiAudioCache();
     saveState();
     setApiKeyStatus("API key removed.");
     if (state.currentStep === 4 || state.currentStep === 5) renderStudyStage();
@@ -4374,10 +4422,10 @@ REQUIREMENTS:
 3. TOPIC: ${topicInstruction}
 4. VOCABULARY INTEGRATION: Naturally incorporate EVERY SINGLE word from the list below at least 1–2 times across different paragraphs. Use the exact word (or natural grammatical inflections) in contexts that match its meaning. Do NOT skip any word.
 5. FORMATTING:
-   - First line MUST be: TITLE: <Your Compelling Title>
-   - Follow with a blank line and ${paragraphCountHint} of pure prose.
-   - Do NOT bold, italicize, underline, quote, or add asterisks around the vocabulary words.
-   - Do NOT include bullet points, vocabulary lists, word counts, or any intro/outro notes.
+  - First line MUST be: TITLE: <Your Compelling Title>
+  - Follow with a blank line and ${paragraphCountHint} of pure prose.
+  - Do NOT bold, italicize, underline, quote, or add asterisks around the vocabulary words.
+  - Do NOT include bullet points, vocabulary lists, word counts, or any intro/outro notes.
 
 TARGET VOCABULARY LIST (${words.length} words — ALL MUST APPEAR):
 ${wordLines}`;
@@ -5167,6 +5215,9 @@ function renderStep1(w, total) {
     ? highlightTargetWord(w.example, w.word, wordLang)
     : "No example sentence yet — click 'Fetch Translation & Details' or 'Enrich Today's Words'.";
 
+  // Pre-warm Gemini native pronunciation in the background
+  prefetchAiPronunciation(w.word, w.fileLang, "word");
+
   studyStageEl.innerHTML = `
     ${renderCardMetaBar(w)}
     <article class="study-card">
@@ -5174,7 +5225,7 @@ function renderStep1(w, total) {
         <div class="word-title-row">
           <h2 class="word-title">${escapeHtml(w.word)}</h2>
           ${w.pos ? `<span class="pos-pill">(${escapeHtml(w.pos)})</span>` : ""}
-          <button id="speakBtn" class="speak-btn" title="Pronounce in ${escapeHtml(getLangName(wordLang))}" type="button">🔊</button>
+          <button id="speakBtn" class="speak-btn" title="Pronounce in ${escapeHtml(getLangName(wordLang))} with Gemini AI" type="button">🔊</button>
         </div>
         ${ipaDisplay ? `<div class="word-ipa">${escapeHtml(ipaDisplay)}</div>` : ""}
         ${
@@ -5199,7 +5250,7 @@ function renderStep1(w, total) {
           <div class="section-label" style="margin:0;">Example Sentence</div>
           ${
             hasRealExample
-              ? `<button id="speakExampleBtn" class="speak-btn" style="width:28px;height:28px;font-size:0.9rem;" title="Pronounce example sentence" type="button">🔊</button>`
+              ? `<button id="speakExampleBtn" class="speak-btn" style="width:28px;height:28px;font-size:0.9rem;" title="Pronounce example sentence with Gemini AI" type="button">🔊</button>`
               : ""
           }
         </div>
@@ -5210,7 +5261,8 @@ function renderStep1(w, total) {
     ${renderNavBar(total, "Proceed to Step 2: Flashcards →")}
   `;
 
-  document.getElementById("speakBtn")?.addEventListener("click", () => speakWord(w.word, w.fileLang));
+  const speakBtnEl = document.getElementById("speakBtn");
+  speakBtnEl?.addEventListener("click", () => speakWord(w.word, w.fileLang, speakBtnEl));
   const speakExBtn = document.getElementById("speakExampleBtn");
   speakExBtn?.addEventListener("click", () => {
     speakSentence(w.example, w.fileLang, speakExBtn);
@@ -5238,6 +5290,8 @@ function renderStep2(w, total) {
   const hadMistakeToday = w.srs.mistakeOnDate === today;
   const currentDiff = w.srs.difficulty;
 
+  prefetchAiPronunciation(w.word, w.fileLang, "word");
+
   studyStageEl.innerHTML = `
     ${renderCardMetaBar(w)}
     <div class="flashcard-scene" id="flashcardScene">
@@ -5247,7 +5301,7 @@ function renderStep2(w, total) {
           <div class="word-title-row" style="justify-content:center;">
             <h2 class="word-title">${escapeHtml(w.word)}</h2>
             ${w.pos ? `<span class="pos-pill">(${escapeHtml(w.pos)})</span>` : ""}
-            <button id="flashcardSpeakBtn" class="speak-btn" title="Pronounce in ${escapeHtml(getLangName(wordLang))}" type="button">🔊</button>
+            <button id="flashcardSpeakBtn" class="speak-btn" title="Pronounce in ${escapeHtml(getLangName(wordLang))} with Gemini AI" type="button">🔊</button>
           </div>
           ${w.ipa ? `<div class="word-ipa">${escapeHtml(w.ipa)}</div>` : ""}
           <p class="flip-hint">Use the "Flip!" button below or press Space to flip</p>
@@ -5259,7 +5313,7 @@ function renderStep2(w, total) {
               <span class="flashcard-back-word">${escapeHtml(w.word)}</span>
               ${w.pos ? `<span class="pos-pill">(${escapeHtml(w.pos)})</span>` : ""}
             </div>
-            <button id="flashcardBackSpeakBtn" class="speak-btn" title="Pronounce in ${escapeHtml(getLangName(wordLang))}" type="button">🔊</button>
+            <button id="flashcardBackSpeakBtn" class="speak-btn" title="Pronounce in ${escapeHtml(getLangName(wordLang))} with Gemini AI" type="button">🔊</button>
           </div>
           <div class="card-section">
             <div class="section-label">Meaning</div>
@@ -5314,12 +5368,14 @@ function renderStep2(w, total) {
     ${renderNavBar(total, "Proceed to Step 3: Write It →")}
   `;
 
-  document.getElementById("flashcardSpeakBtn")?.addEventListener("click", () => {
-    speakWord(w.word, w.fileLang);
+  const frontSpeakBtn = document.getElementById("flashcardSpeakBtn");
+  frontSpeakBtn?.addEventListener("click", () => {
+    speakWord(w.word, w.fileLang, frontSpeakBtn);
   });
 
-  document.getElementById("flashcardBackSpeakBtn")?.addEventListener("click", () => {
-    speakWord(w.word, w.fileLang);
+  const backSpeakBtn = document.getElementById("flashcardBackSpeakBtn");
+  backSpeakBtn?.addEventListener("click", () => {
+    speakWord(w.word, w.fileLang, backSpeakBtn);
   });
 
   document.getElementById("flipCardBtn")?.addEventListener("click", () => {
@@ -5648,7 +5704,7 @@ function renderStep4(w, todayWords, allCheckedWords) {
                 id="speakQuestionBtn"
                 class="speak-btn"
                 style="width:30px;height:30px;font-size:0.92rem;"
-                title="Pronounce question sentence"
+                title="Pronounce question sentence with Gemini AI"
                 type="button"
               >🔊</button>
             </div>`
@@ -6006,6 +6062,10 @@ function renderStep5(words) {
     ? Boolean(findWordInHighlightsDeck(selectedWord.word, selectedWordLang).wordObj)
     : false;
 
+  if (selectedWord) {
+    prefetchAiPronunciation(selectedWord.word, passage?.language || selectedWord.fileLang, "word");
+  }
+
   const lookupBarHtml = selectedWord
     ? `
       <div id="readingLookupBar" class="reading-lookup-bar">
@@ -6020,7 +6080,7 @@ function renderStep5(words) {
                   )}</span>`
                 : ""
             }
-            <button id="lookupSpeakBtn" class="speak-btn" style="width:32px;height:32px;font-size:0.95rem;" title="Pronounce word" type="button">🔊</button>
+            <button id="lookupSpeakBtn" class="speak-btn" style="width:32px;height:32px;font-size:0.95rem;" title="Pronounce word with Gemini AI" type="button">🔊</button>
             <button id="lookupTranslateBtn" class="btn btn-secondary btn-sm" type="button" ${
               isTranslatingLookup ? "disabled" : ""
             }>
@@ -6257,8 +6317,11 @@ function renderStep5(words) {
     }, 180);
   });
 
-  document.getElementById("lookupSpeakBtn")?.addEventListener("click", () => {
-    if (selectedWord) speakWord(selectedWord.word, selectedWord.fileLang);
+  const lookupSpeakBtnEl = document.getElementById("lookupSpeakBtn");
+  lookupSpeakBtnEl?.addEventListener("click", () => {
+    if (selectedWord) {
+      speakWord(selectedWord.word, passage?.language || selectedWord.fileLang, lookupSpeakBtnEl);
+    }
   });
 
   document.getElementById("lookupTranslateBtn")?.addEventListener("click", () => {
@@ -6316,8 +6379,8 @@ function renderStep5(words) {
     chip.addEventListener("click", () => {
       const targetId = chip.dataset.chipWordId;
       handleStep5WordSelection(targetId);
-      const firstHit = studyStageEl.querySelector(
-        `.reading-highlight[data-reading-word-id="${CSS.escape(targetId)}"]`
+      const firstHit = Array.from(studyStageEl.querySelectorAll(".reading-highlight")).find(
+        (el) => el.dataset.readingWordId === targetId
       );
       if (firstHit) {
         firstHit.scrollIntoView({ behavior: "smooth", block: "center" });
