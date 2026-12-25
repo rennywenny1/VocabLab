@@ -1828,7 +1828,7 @@ function scheduleCloudSync() {
   if (cloudSyncDebounceId) clearTimeout(cloudSyncDebounceId);
   cloudSyncDebounceId = setTimeout(() => {
     cloudSyncDebounceId = null;
-    if (currentUser && !isSyncingFromCloud) saveUserData(currentUser.uid);
+  scheduleCloudSync();
   }, 550);
 }
 
