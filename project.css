@@ -2533,11 +2533,11 @@ textarea {
   border-color: var(--danger);
 }
 
-.blocks-cell.filled-0 { background: #6b8e67; border-color: #496645; }
-.blocks-cell.filled-1 { background: #5a7fa6; border-color: #3d5d7e; }
-.blocks-cell.filled-2 { background: #b58446; border-color: #8c6330; }
-.blocks-cell.filled-3 { background: #9c6278; border-color: #774458; }
-.blocks-cell.filled-4 { background: #7f73a8; border-color: #5d5382; }
+.blocks-cell.filled-0, .mini-piece-cell.filled-0 { background: #6b8e67; border: 1px solid #496645; }
+.blocks-cell.filled-1, .mini-piece-cell.filled-1 { background: #5a7fa6; border: 1px solid #3d5d7e; }
+.blocks-cell.filled-2, .mini-piece-cell.filled-2 { background: #b58446; border: 1px solid #8c6330; }
+.blocks-cell.filled-3, .mini-piece-cell.filled-3 { background: #9c6278; border: 1px solid #774458; }
+.blocks-cell.filled-4, .mini-piece-cell.filled-4 { background: #7f73a8; border: 1px solid #5d5382; }
 
 .blocks-tray {
   display: grid;
