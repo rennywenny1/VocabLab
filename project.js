@@ -1,5 +1,4 @@
-import { initializeApp } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
-import { getAnalytics } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-analytics.js";
+import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
 import {
   getAuth,
   GoogleAuthProvider,
@@ -8,39 +7,40 @@ import {
   getRedirectResult,
   signOut,
   onAuthStateChanged
-} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
+} from "https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js";
 import {
   getFirestore,
   doc,
   getDoc,
   setDoc,
+  updateDoc,
+  deleteDoc,
   collection,
   query,
   where,
+  limit,
   getDocs,
-  updateDoc
-} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
+  serverTimestamp
+} from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
 
-// ---------- Firebase & Backend Proxy Initialization ----------
+// ---------- Firebase & Backend Proxy Initialization (Synced with Android VocabLab!) ----------
 const firebaseConfig = {
-  apiKey: "AIzaSyDmCmLkP4pkp-a4IWKiAGuqUwTSCUwHfwc",
-  authDomain: "vocablab-465ae.firebaseapp.com",
-  projectId: "vocablab-465ae",
-  storageBucket: "vocablab-465ae.firebasestorage.app",
-  messagingSenderId: "26763183132",
-  appId: "1:26763183132:web:b54bbb8bbb6f5a634d4bd9",
-  measurementId: "G-KK71JT869M"
+  apiKey: "AIzaSyAJzWSg0xruK3lh1WeJx7fT5EwJft5qp-g",
+  authDomain: "gen-lang-client-0917550356.firebaseapp.com",
+  projectId: "gen-lang-client-0917550356",
+  storageBucket: "gen-lang-client-0917550356.firebasestorage.app",
+  messagingSenderId: "636593687493",
+  appId: "1:636593687493:web:646662ac80957db14259ac"
 };
 
-// Optional serverless / backend endpoint so API keys do not need to live in frontend code or GitHub
+const FIRESTORE_DATABASE_ID = "ai-studio-android-vocablab-c3cd1c54-b578-4198-b63e-f045d7274272";
+
+// Optional serverless / backend endpoint so Gemini API keys do not need to live in frontend code or GitHub
 const AI_PROXY_URL = "";
 
 const app = initializeApp(firebaseConfig);
-try {
-  getAnalytics(app);
-} catch (_) {}
 const auth = getAuth(app);
-const db = getFirestore(app);
+const db = getFirestore(app, FIRESTORE_DATABASE_ID);
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: "select_account" });
