@@ -1208,7 +1208,258 @@ function renderStreakUI({ justLit = false } = {}) {
     streakBadgeEl.classList.add("just-lit");
   }
 }
-// ---------- Friends, Presence & Nudges (Preserved 100% compatible with vocablab-465ae rules) ----------
+// ---------- Android-Compatible Firestore ID & Schema Helpers ----------
+const VALID_FIRESTORE_ID_RX = /^[a-zA-Z0-9_-]{1,128}$/;
+const VALID_FRIEND_CODE_RX = /^VL-[A-Z0-9]{6}$/;
+const VALID_DATE_KEY_RX = /^\d{4}-\d{2}-\d{2}$/;
+
+let cloudSyncDebounceId = null;
+let cloudSyncInFlight = false;
+let cloudSyncQueued = false;
+let lastSyncedProfileSig = "";
+const lastSyncedDeckSigs = new Map();
+const lastSyncedSrsSigs = new Map();
+
+function normalizeWordKey(raw) {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s'-]/gu, "")
+    .replace(/\s+/g, " ");
+}
+
+function normalizeRootKey(raw) {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+function sanitizeDateKey(val) {
+  const s = String(val || "").trim();
+  return VALID_DATE_KEY_RX.test(s) ? s : "";
+}
+
+async function sha256Hex(str) {
+  const bytes = new TextEncoder().encode(String(str || ""));
+  const hashBuf = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(hashBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function safeDocId(raw) {
+  const clean = String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+  const hash = (await sha256Hex(raw)).slice(0, 16);
+  return clean.trim() ? `${clean}_${hash}` : `id_${hash}`;
+}
+
+async function deckDocId(rawDeckId) {
+  const s = String(rawDeckId || "");
+  return VALID_FIRESTORE_ID_RX.test(s) ? s : await safeDocId(s);
+}
+
+function pairId(a, b) {
+  return a < b ? `${a}_${b}` : `${b}_${a}`;
+}
+
+function getSafeDisplayName(user) {
+  const raw = user?.displayName || user?.email?.split("@")[0] || "VocabLab Learner";
+  return String(raw).trim().slice(0, 100) || "VocabLab Learner";
+}
+
+function normalizeLangForCloud(lang) {
+  const s = String(lang || "en").trim().slice(0, 16);
+  return s.length >= 2 ? s : "en";
+}
+
+function mapDeckToCloudPayload(file, uid) {
+  const safeSource = file.isHighlightsDeck
+    ? "highlights"
+    : ["txt", "pdf", "sample", "highlights"].includes(file.sourceType)
+      ? file.sourceType
+      : String(file.name || "").toLowerCase().endsWith(".pdf")
+        ? "pdf"
+        : String(file.id || "").startsWith("demo-")
+          ? "sample"
+          : "txt";
+
+  const words = (file.words || []).slice(0, 1500).map((w) => {
+    const item = {
+      id: String(w.id || `w-${Math.random().toString(36).slice(2, 8)}`),
+      word: String(w.word || ""),
+      meaning: String(w.definition || w.meaning || ""),
+      pos: String(w.pos || ""),
+      pronunciation: String(w.ipa || w.pronunciation || ""),
+      translation: String(w.turkish || w.translation || ""),
+      translationLang: String(w.turkishLang || w.translationLang || ""),
+      example: String(w.example || ""),
+      language: normalizeLangForCloud(w.language || file.lang || "auto"),
+      highlightPage: Number.isInteger(w.highlightPage) ? w.highlightPage : -1
+    };
+    if (w.split && String(w.split).trim()) item.split = String(w.split).trim();
+    if (Array.isArray(w.morphemes) && w.morphemes.length) {
+      item.morphemes = w.morphemes
+        .filter((m) => m?.part && m?.meaning)
+        .map((m) => ({
+          part: String(m.part).trim(),
+          type: String(m.type || "root").trim().toLowerCase() || "root",
+          meaning: String(m.meaning).trim()
+        }));
+    }
+    if (w.literal && String(w.literal).trim()) item.literal = String(w.literal).trim();
+    if (w.breakdownChecked || (item.morphemes && item.morphemes.length)) item.breakdownChecked = true;
+    return item;
+  });
+
+  return {
+    userId: uid,
+    name: String(file.name || "Vocabulary Deck").trim().slice(0, 160) || "Vocabulary Deck",
+    language: normalizeLangForCloud(file.lang || "auto"),
+    sourceType: safeSource,
+    highlightDeck: Boolean(file.isHighlightsDeck),
+    selected: Boolean(file.checked),
+    words
+  };
+}
+
+function mapCloudDeckToLocalFile(docId, data, srsMap = {}) {
+  const rawWords = Array.isArray(data?.words) ? data.words : [];
+  const words = rawWords.map((m, idx) => {
+    const wordText = String(m?.word || "").trim();
+    const key = normalizeWordKey(wordText);
+    const cloudSrs = srsMap[key] || null;
+    const rawMorphs = Array.isArray(m?.morphemes) ? m.morphemes : [];
+    const parsedMorphs = rawMorphs
+      .filter((mm) => mm?.part && mm?.meaning)
+      .map((mm) => ({
+        part: String(mm.part).trim(),
+        type: String(mm.type || "root").trim().toLowerCase() || "root",
+        meaning: String(mm.meaning).trim()
+      }));
+    const w = {
+      id: String(m?.id || `${docId}-w-${idx}`),
+      word: wordText,
+      definition: String(m?.meaning || m?.definition || ""),
+      pos: String(m?.pos || ""),
+      ipa: String(m?.pronunciation || m?.ipa || ""),
+      turkish: String(m?.translation || m?.turkish || ""),
+      turkishLang: String(m?.translationLang || m?.turkishLang || ""),
+      example: String(m?.example || ""),
+      exampleAiGenerated: Boolean(m?.example),
+      satPassage: "",
+      satDistractors: [],
+      satAiGenerated: false,
+      defaultQuestions: {},
+      split: parsedMorphs.length && m?.split ? String(m.split) : "",
+      morphemes: parsedMorphs,
+      literal: parsedMorphs.length && m?.literal ? String(m.literal) : "",
+      breakdownChecked: Boolean(m?.breakdownChecked || parsedMorphs.length),
+      highlightPage: typeof m?.highlightPage === "number" && m.highlightPage >= 0 ? m.highlightPage : null
+    };
+    ensureSrs(w);
+    if (cloudSrs) {
+      w.srs.dueDate = sanitizeDateKey(cloudSrs.dueDate) || null;
+      w.srs.lastStudiedDate = sanitizeDateKey(cloudSrs.lastStudiedDate) || null;
+      w.srs.difficulty = cloudSrs.difficulty && cloudSrs.difficulty !== "new" ? cloudSrs.difficulty : null;
+      w.srs.reviewCount = Number(cloudSrs.reviewCount) || 0;
+      w.srs.mistakeOnDate = sanitizeDateKey(cloudSrs.mistakeOnDate) || null;
+      w.srs.isMistakeReview = Boolean(cloudSrs.mistakeReview);
+      w.srs.writeAttempts = Number(cloudSrs.writeAttempts) || 0;
+      w.srs.writeCorrect = Number(cloudSrs.writeCorrect) || 0;
+      w.srs.satAttempts = Number(cloudSrs.satAttempts) || 0;
+      w.srs.satCorrect = Number(cloudSrs.satCorrect) || 0;
+    }
+    return w;
+  });
+
+  return {
+    id: docId,
+    name: String(data?.name || "Deck"),
+    lang: String(data?.language || "auto"),
+    sourceType: String(data?.sourceType || "txt"),
+    isHighlightsDeck: Boolean(data?.highlightDeck),
+    checked: data?.selected !== false,
+    words
+  };
+}
+
+function mapWordSrsToCloudPayload(word, uid) {
+  const srs = ensureSrs(word);
+  const wordKey = normalizeWordKey(word.word).slice(0, 200);
+  const rawDiff = String(srs.difficulty || "new").toLowerCase();
+  const safeDiff = ["new", "easy", "medium", "hard"].includes(rawDiff) ? rawDiff : "new";
+  return {
+    userId: uid,
+    wordKey,
+    dueDate: sanitizeDateKey(srs.dueDate),
+    lastStudiedDate: sanitizeDateKey(srs.lastStudiedDate),
+    difficulty: safeDiff,
+    reviewCount: Math.max(0, Math.min(100000, Math.floor(Number(srs.reviewCount) || 0))),
+    mistakeOnDate: sanitizeDateKey(srs.mistakeOnDate),
+    mistakeReview: Boolean(srs.isMistakeReview),
+    writeAttempts: Math.max(0, Math.min(100000, Math.floor(Number(srs.writeAttempts) || 0))),
+    writeCorrect: Math.max(0, Math.min(100000, Math.floor(Number(srs.writeCorrect) || 0))),
+    satAttempts: Math.max(0, Math.min(100000, Math.floor(Number(srs.satAttempts) || 0))),
+    satCorrect: Math.max(0, Math.min(100000, Math.floor(Number(srs.satCorrect) || 0)))
+  };
+}
+
+function mapCloudMorphemeCacheToLocal(deckId, data) {
+  const langCode = String(data?.languageCode || "en");
+  const rawFamilies = Array.isArray(data?.families) ? data.families : [];
+  const families = rawFamilies
+    .map((f) => {
+      const rootDisplay = String(f?.rootDisplay || f?.root || "").trim();
+      if (!rootDisplay) return null;
+      const rawWords = Array.isArray(f?.words) ? f.words : [];
+      const words = rawWords
+        .map((w) => {
+          const wordStr = String(w?.word || "").trim();
+          if (!wordStr) return null;
+          const rawParts = Array.isArray(w?.parts) ? w.parts : Array.isArray(w?.morphemes) ? w.morphemes : [];
+          const morphemes = rawParts
+            .filter((p) => p?.part)
+            .map((p) => ({
+              part: String(p.part).trim(),
+              type: String(p.type || "root").trim().toLowerCase() || "root",
+              meaning: String(p.meaning || "").trim()
+            }));
+          return {
+            word: wordStr,
+            definition: String(w?.meaning || w?.definition || ""),
+            translation: String(w?.translation || ""),
+            example: String(w?.example || ""),
+            pos: String(w?.pos || ""),
+            isFromDeck: Boolean(w?.fromDeck ?? w?.isFromDeck),
+            split: morphemes.map((m) => m.part.replace(/^-|-$/g, "")).join(" · "),
+            literal: String(w?.literalMeaning || w?.literal || ""),
+            morphemes
+          };
+        })
+        .filter(Boolean);
+      return {
+        root: rootDisplay,
+        rootKey: String(f?.rootKey || normalizeRootKey(rootDisplay) || rootDisplay.toLowerCase()),
+        origin: String(f?.originLanguage || f?.origin || "Root"),
+        originForm: String(f?.originForm || ""),
+        coreMeaning: String(f?.coreMeaning || ""),
+        thinkExamples: String(f?.thinkExamples || ""),
+        words
+      };
+    })
+    .filter((f) => f && f.words.length);
+
+  return {
+    deckId,
+    deckName: String(data?.deckName || "Deck"),
+    languageCode: langCode,
+    wordCountSnapshot: Number(data?.wordCountSnapshot) || 0,
+    families
+  };
+}
+
+// ---------- Friends, Presence & Nudges (100% synced with Android CloudSyncRepository.kt & firestore.rules) ----------
 function setFriendsStatus(msg, isError = false) {
   if (!friendsStatusEl) return;
   friendsStatusEl.style.color = isError ? "var(--danger)" : "var(--primary-text)";
@@ -1222,45 +1473,98 @@ function generateFriendCode() {
   return code;
 }
 
-async function ensureFriendCodeForUser(user, existingCode = "") {
-  let code = String(existingCode || "").trim().toUpperCase();
-  const displayName = user.displayName || user.email?.split("@")[0] || "Learner";
-  if (!code) {
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const candidate = generateFriendCode();
-      const snap = await getDoc(doc(db, "friendCodes", candidate));
-      if (!snap.exists()) { code = candidate; break; }
+async function claimOrVerifyFriendCode(user, preferredCode = "") {
+  const uid = user.uid;
+  const safeName = getSafeDisplayName(user);
+  const pref = String(preferredCode || "").trim().toUpperCase();
+
+  if (VALID_FRIEND_CODE_RX.test(pref)) {
+    const codeRef = doc(db, "friendCodes", pref);
+    const snap = await getDoc(codeRef);
+    if (snap.exists()) {
+      if (snap.data()?.userId === uid) {
+        await updateDoc(codeRef, { displayName: safeName, updatedAt: serverTimestamp() }).catch(() => {});
+        return pref;
+      }
+    } else {
+      try {
+        await setDoc(codeRef, {
+          userId: uid,
+          displayName: safeName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+        return pref;
+      } catch (_) {}
     }
-    if (!code) code = generateFriendCode();
   }
-  await setDoc(doc(db, "friendCodes", code), { uid: user.uid, displayName, code, updatedAt: new Date().toISOString() }, { merge: true });
-  await setDoc(doc(db, "users", user.uid), { uid: user.uid, displayName, friendCode: code }, { merge: true });
-  return code;
+
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const candidate = generateFriendCode();
+    const codeRef = doc(db, "friendCodes", candidate);
+    const snap = await getDoc(codeRef);
+    if (!snap.exists()) {
+      try {
+        await setDoc(codeRef, {
+          userId: uid,
+          displayName: safeName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+        return candidate;
+      } catch (_) {}
+    }
+  }
+  throw new Error("Could not allocate a unique friend code.");
 }
 
-async function updatePresenceHeartbeat(isOnline = true) {
-  if (!currentUser) return;
+async function syncFriendPresenceDoc(user) {
+  if (!user || !VALID_FRIEND_CODE_RX.test(state.friendCode || "")) return;
   normalizeStreak();
+  const uid = user.uid;
+  const safeName = getSafeDisplayName(user);
+  const today = getLocalDateStr(0);
+  const lastCompleted = sanitizeDateKey(state.streak.lastCompletedDate);
+  const completedToday = lastCompleted === today;
+  const profileRef = doc(db, "friendProfiles", uid);
+
   try {
-    await setDoc(doc(db, "users", currentUser.uid), {
-      uid: currentUser.uid,
-      displayName: currentUser.displayName || currentUser.email?.split("@")[0] || "Learner",
-      friendCode: state.friendCode || "",
-      currentStreak: state.streak.currentStreak || 0,
-      longestStreak: state.streak.longestStreak || 0,
-      lastCompletedDate: state.streak.lastCompletedDate || null,
-      isOnline: Boolean(isOnline),
-      lastSeen: Date.now()
-    }, { merge: true });
+    const snap = await getDoc(profileRef);
+    const common = {
+      displayName: safeName,
+      friendCode: state.friendCode,
+      currentStreak: Math.max(0, Math.floor(Number(state.streak.currentStreak) || 0)),
+      longestStreak: Math.max(0, Math.floor(Number(state.streak.longestStreak) || 0)),
+      lastCompletedDate: lastCompleted,
+      completedToday,
+      lastActiveAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    };
+    if (snap.exists()) {
+      await updateDoc(profileRef, common);
+    } else {
+      await setDoc(profileRef, {
+        userId: uid,
+        ...common,
+        createdAt: serverTimestamp()
+      });
+    }
   } catch (_) {}
+}
+
+async function updatePresenceHeartbeat() {
+  if (!currentUser) return;
+  await syncFriendPresenceDoc(currentUser);
 }
 
 function startSocialLoops() {
   stopSocialLoops();
-  updatePresenceHeartbeat(true);
+  updatePresenceHeartbeat();
   loadFriendsAndStreaks();
   loadLoginNudgesForToday();
-  presenceTimerId = setInterval(() => { if (currentUser && document.visibilityState !== "hidden") updatePresenceHeartbeat(true); }, 60000);
+  presenceTimerId = setInterval(() => {
+    if (currentUser && document.visibilityState !== "hidden") updatePresenceHeartbeat();
+  }, 60000);
   friendsRefreshTimerId = setInterval(() => {
     if (currentUser && document.visibilityState !== "hidden") {
       loadFriendsAndStreaks();
@@ -1279,24 +1583,45 @@ function stopSocialLoops() {
 async function loadFriendsAndStreaks() {
   if (!currentUser) { friendProfilesCache = []; renderFriendsUI(); return; }
   try {
-    const snap = await getDocs(query(collection(db, "friendships"), where("users", "array-contains", currentUser.uid)));
+    const snap = await getDocs(
+      query(collection(db, "friendships"), where("memberUids", "array-contains", currentUser.uid))
+    );
     const friendUids = [];
     snap.forEach((d) => {
-      const other = (d.data()?.users || []).find((u) => u && u !== currentUser.uid);
+      const other = (d.data()?.memberUids || []).find((u) => u && u !== currentUser.uid);
       if (other && !friendUids.includes(other)) friendUids.push(other);
     });
-    const profiles = await Promise.all(friendUids.map(async (uid) => {
-      try {
-        const uSnap = await getDoc(doc(db, "users", uid));
-        if (!uSnap.exists()) return null;
-        const d = uSnap.data();
-        const today = getLocalDateStr(0);
-        const yesterday = getLocalDateStr(-1);
-        let sVal = Number(d.currentStreak) || 0;
-        if (d.lastCompletedDate && d.lastCompletedDate !== today && d.lastCompletedDate !== yesterday) sVal = 0;
-        return { uid, displayName: d.displayName || "Friend", currentStreak: sVal, lastCompletedDate: d.lastCompletedDate || null, isOnline: Boolean(d.isOnline), lastSeen: Number(d.lastSeen) || 0 };
-      } catch (_) { return null; }
-    }));
+    const today = getLocalDateStr(0);
+    const yesterday = getLocalDateStr(-1);
+    const nowMs = Date.now();
+
+    const profiles = await Promise.all(
+      friendUids.map(async (uid) => {
+        try {
+          const pSnap = await getDoc(doc(db, "friendProfiles", uid));
+          if (!pSnap.exists()) return null;
+          const d = pSnap.data();
+          const lastCompleted = sanitizeDateKey(d.lastCompletedDate);
+          let sVal = Number(d.currentStreak) || 0;
+          if (lastCompleted && lastCompleted !== today && lastCompleted !== yesterday) sVal = 0;
+          const lastActiveMs = typeof d.lastActiveAt?.toMillis === "function" ? d.lastActiveAt.toMillis() : 0;
+          const isOnline = lastActiveMs > 0 && nowMs - lastActiveMs <= 5 * 60 * 1000;
+          return {
+            uid,
+            displayName: d.displayName || "Learner",
+            friendCode: d.friendCode || "",
+            currentStreak: sVal,
+            longestStreak: Number(d.longestStreak) || 0,
+            lastCompletedDate: lastCompleted || null,
+            completedToday: Boolean(d.completedToday) && lastCompleted === today,
+            isOnline,
+            lastSeen: lastActiveMs
+          };
+        } catch (_) {
+          return null;
+        }
+      })
+    );
     friendProfilesCache = profiles.filter(Boolean);
     renderFriendsUI();
   } catch (_) {}
@@ -1305,17 +1630,32 @@ async function loadFriendsAndStreaks() {
 async function addFriendByCode(rawCode) {
   if (!currentUser) return;
   const code = String(rawCode || "").trim().toUpperCase();
-  if (!code) return setFriendsStatus("Enter a friend code first.", true);
+  if (!VALID_FRIEND_CODE_RX.test(code)) {
+    return setFriendsStatus("Enter a valid friend code (e.g. VL-ABC123).", true);
+  }
   addFriendBtn.disabled = true;
   try {
     const snap = await getDoc(doc(db, "friendCodes", code));
-    if (!snap.exists()) return setFriendsStatus("No user found with that code.", true);
-    const targetUid = String(snap.data()?.uid || "").trim();
-    if (!targetUid || targetUid === currentUser.uid) return setFriendsStatus("Invalid friend code.", true);
-    const pairId = [currentUser.uid, targetUid].sort().join("_");
-    await setDoc(doc(db, "friendships", pairId), { users: [currentUser.uid, targetUid].sort(), status: "accepted", createdAt: new Date().toISOString() }, { merge: true });
+    if (!snap.exists()) return setFriendsStatus(`No learner found with code ${code}.`, true);
+    const targetUid = String(snap.data()?.userId || "").trim();
+    const friendName = String(snap.data()?.displayName || "Friend");
+    if (!targetUid || targetUid === currentUser.uid) {
+      return setFriendsStatus("That's your own friend code!", true);
+    }
+    const fid = pairId(currentUser.uid, targetUid);
+    const fRef = doc(db, "friendships", fid);
+    const fSnap = await getDoc(fRef);
+    if (!fSnap.exists()) {
+      await setDoc(fRef, {
+        memberUids: [currentUser.uid, targetUid].sort(),
+        initiatorId: currentUser.uid,
+        friendCodeUsed: code,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
     if (friendCodeInput) friendCodeInput.value = "";
-    setFriendsStatus(`Added ${snap.data().displayName || "friend"}!`);
+    setFriendsStatus(`Added ${friendName}!`);
     await loadFriendsAndStreaks();
   } catch (err) {
     setFriendsStatus(`Could not add friend: ${err.message}`, true);
@@ -1329,14 +1669,27 @@ async function sendNudgeToFriend(friendProfile) {
   const today = getLocalDateStr(0);
   if (sentNudgesToday.has(friendProfile.uid)) return;
   try {
-    await setDoc(doc(db, "nudges", `${currentUser.uid}_${friendProfile.uid}_${today}`), {
-      fromUid: currentUser.uid,
-      fromName: currentUser.displayName || currentUser.email?.split("@")[0] || "A friend",
-      toUid: friendProfile.uid,
-      date: today,
-      seen: false,
-      createdAt: new Date().toISOString()
-    }, { merge: true });
+    const existingSnap = await getDocs(
+      query(
+        collection(db, "nudges"),
+        where("fromUserId", "==", currentUser.uid),
+        where("toUserId", "==", friendProfile.uid),
+        where("dateKey", "==", today),
+        limit(1)
+      )
+    );
+    if (existingSnap.empty) {
+      const nudgeId = await safeDocId(`${currentUser.uid}_${friendProfile.uid}_${today}`);
+      await setDoc(doc(db, "nudges", nudgeId), {
+        fromUserId: currentUser.uid,
+        fromDisplayName: getSafeDisplayName(currentUser),
+        toUserId: friendProfile.uid,
+        dateKey: today,
+        dismissed: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
     sentNudgesToday.add(friendProfile.uid);
     setFriendsStatus(`Nudged ${friendProfile.displayName}!`);
     renderFriendsUI();
@@ -1348,8 +1701,13 @@ async function sendNudgeToFriend(friendProfile) {
 async function loadLoginNudgesForToday() {
   if (!currentUser) { activeNudges = []; renderNudgeBanner(); return; }
   try {
-    const snap = await getDocs(query(collection(db, "nudges"), where("toUid", "==", currentUser.uid), where("date", "==", getLocalDateStr(0)), where("seen", "==", false)));
-    activeNudges = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const today = getLocalDateStr(0);
+    const snap = await getDocs(
+      query(collection(db, "nudges"), where("toUserId", "==", currentUser.uid))
+    );
+    activeNudges = snap.docs
+      .map((d) => ({ id: d.id, ...d.data() }))
+      .filter((n) => n.dateKey === today && !n.dismissed);
     renderNudgeBanner();
   } catch (_) {}
 }
@@ -1358,13 +1716,20 @@ async function markActiveNudgesSeen() {
   const list = [...activeNudges];
   activeNudges = [];
   renderNudgeBanner();
-  await Promise.all(list.map((n) => updateDoc(doc(db, "nudges", n.id), { seen: true, seenAt: new Date().toISOString() }).catch(() => {})));
+  await Promise.all(
+    list.map((n) =>
+      updateDoc(doc(db, "nudges", n.id), {
+        dismissed: true,
+        updatedAt: serverTimestamp()
+      }).catch(() => {})
+    )
+  );
 }
 
 function renderNudgeBanner() {
   if (!nudgeBannerEl || !nudgeBannerTextEl) return;
   if (!currentUser || !activeNudges.length) { nudgeBannerEl.classList.add("hidden"); return; }
-  const names = [...new Set(activeNudges.map((n) => n.fromName || "A friend"))];
+  const names = [...new Set(activeNudges.map((n) => n.fromDisplayName || "A friend"))];
   nudgeBannerTextEl.textContent = `${names.join(" and ")} nudged you to finish today's words!`;
   nudgeBannerEl.classList.remove("hidden");
 }
@@ -1387,8 +1752,8 @@ function renderFriendsUI() {
   }
   const today = getLocalDateStr(0);
   friendsListEl.innerHTML = friendProfilesCache.map((f) => {
-    const online = f.isOnline && f.lastSeen && Date.now() - f.lastSeen <= 150000;
-    const lit = f.lastCompletedDate === today;
+    const online = Boolean(f.isOnline);
+    const lit = f.completedToday || f.lastCompletedDate === today;
     const nudged = sentNudgesToday.has(f.uid);
     return `
       <div class="friend-item">
@@ -1414,7 +1779,7 @@ function renderFriendsUI() {
   });
 }
 
-// ---------- Auth & Cloud Sync ----------
+// ---------- Auth & Live Cross-Device Android Cloud Sync ----------
 function setAuthStatus(msg, isError = false) {
   if (!authStatusEl) return;
   authStatusEl.style.color = isError ? "var(--danger)" : "var(--primary-text)";
@@ -1441,7 +1806,6 @@ async function signInWithGoogle() {
 }
 
 async function signOutUser() {
-  await updatePresenceHeartbeat(false);
   await signOut(auth);
   stopSocialLoops();
   state.files = [];
@@ -1450,45 +1814,216 @@ async function signOutUser() {
   state.writeResults = {};
   state.satResults = {};
   state.morphemeDeckCaches = {};
+  highlightedWords = [];
+  lastSyncedProfileSig = "";
+  lastSyncedDeckSigs.clear();
+  lastSyncedSrsSigs.clear();
   localStorage.clear();
   setAuthStatus("Signed out.");
   renderAll();
 }
 
-async function saveUserData(uid) {
-  if (!uid || isSyncingFromCloud) return;
+function scheduleCloudSync() {
+  if (!currentUser || isSyncingFromCloud) return;
+  if (cloudSyncDebounceId) clearTimeout(cloudSyncDebounceId);
+  cloudSyncDebounceId = setTimeout(() => {
+    cloudSyncDebounceId = null;
+    if (currentUser && !isSyncingFromCloud) saveUserData(currentUser.uid);
+  }, 550);
+}
+
+async function upsertUserProfileDoc(user) {
   normalizeStreak();
+  const uid = user.uid;
+  const displayName = getSafeDisplayName(user);
+  const email = user.email ? String(user.email).trim().slice(0, 200) : "";
+  const today = getLocalDateStr(0);
+  const lastCompletedDate = sanitizeDateKey(state.streak.lastCompletedDate);
+  const completedToday = lastCompletedDate === today;
+  const firstUseDate = sanitizeDateKey(state.streak.firstUseDate) || today;
+  const completedDates = [...new Set((state.streak.completedDates || []).map(sanitizeDateKey).filter(Boolean))]
+    .sort()
+    .slice(-3650);
+
+  const profilePayload = {
+    displayName,
+    friendCode: state.friendCode,
+    targetLang: normalizeLangForCloud(state.settings.targetLang || "tr"),
+    dailyGoal: Math.max(MIN_DAILY_WORDS, Math.min(250, Math.floor(Number(state.settings.dailyLimit) || DEFAULT_DAILY_WORDS))),
+    currentStreak: Math.max(0, Math.min(100000, Math.floor(Number(state.streak.currentStreak) || 0))),
+    longestStreak: Math.max(0, Math.min(100000, Math.floor(Number(state.streak.longestStreak) || 0))),
+    lastCompletedDate,
+    completedToday,
+    firstUseDate,
+    completedDates
+  };
+  if (email) profilePayload.email = email;
+
+  const sig = JSON.stringify(profilePayload);
+  if (sig === lastSyncedProfileSig) return;
+
+  const userRef = doc(db, "users", uid);
+  const snap = await getDoc(userRef);
+  if (snap.exists()) {
+    await updateDoc(userRef, {
+      ...profilePayload,
+      updatedAt: serverTimestamp()
+    });
+  } else {
+    await setDoc(userRef, {
+      userId: uid,
+      ...profilePayload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    });
+  }
+  lastSyncedProfileSig = sig;
+  await syncFriendPresenceDoc(user);
+}
+
+async function saveUserData(uid) {
+  if (!uid || !currentUser || isSyncingFromCloud) return;
+  if (cloudSyncInFlight) {
+    cloudSyncQueued = true;
+    return;
+  }
+  cloudSyncInFlight = true;
   try {
-    await setDoc(doc(db, "users", uid), {
-      uid,
-      displayName: currentUser?.displayName || currentUser?.email?.split("@")[0] || "Learner",
-      friendCode: state.friendCode || "",
-      files: state.files,
-      highlightedWords,
-      settings: state.settings,
-      streak: state.streak,
-      currentStreak: state.streak.currentStreak || 0,
-      longestStreak: state.streak.longestStreak || 0,
-      lastCompletedDate: state.streak.lastCompletedDate || null,
-      dailySession: state.dailySession,
-      writeResults: state.writeResults,
-      satResults: state.satResults,
-      savedRoots: state.savedRoots,
-      updatedAt: new Date().toISOString()
-    }, { merge: true });
-    setAuthStatus("Synced to cloud.");
+    // 1. Sync user profile + streak + friendPresence
+    if (VALID_FRIEND_CODE_RX.test(state.friendCode || "")) {
+      await upsertUserProfileDoc(currentUser);
+    }
+
+    // 2. Sync decks subcollection (only changed decks + delete removed decks)
+    const currentDeckIds = new Set();
+    for (const file of state.files) {
+      const dId = await deckDocId(file.id);
+      if (dId !== file.id) file.id = dId;
+      currentDeckIds.add(dId);
+      const payload = mapDeckToCloudPayload(file, uid);
+      const sig = JSON.stringify(payload);
+      if (lastSyncedDeckSigs.get(dId) !== sig) {
+        const ref = doc(db, "users", uid, "decks", dId);
+        const snap = await getDoc(ref);
+        if (snap.exists()) {
+          const { userId: _u, ...updateFields } = payload;
+          await updateDoc(ref, { ...updateFields, updatedAt: serverTimestamp() });
+        } else {
+          await setDoc(ref, { ...payload, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+        }
+        lastSyncedDeckSigs.set(dId, sig);
+      }
+    }
+    for (const prevId of [...lastSyncedDeckSigs.keys()]) {
+      if (!currentDeckIds.has(prevId)) {
+        await deleteDoc(doc(db, "users", uid, "decks", prevId)).catch(() => {});
+        lastSyncedDeckSigs.delete(prevId);
+      }
+    }
+
+    // 3. Sync SRS subcollection (only words whose SRS state changed or was studied)
+    const seenWordKeys = new Set();
+    for (const file of state.files) {
+      for (const word of file.words || []) {
+        const payload = mapWordSrsToCloudPayload(word, uid);
+        if (!payload.wordKey || seenWordKeys.has(payload.wordKey)) continue;
+        seenWordKeys.add(payload.wordKey);
+
+        const isTouched =
+          Boolean(payload.dueDate) ||
+          Boolean(payload.lastStudiedDate) ||
+          payload.difficulty !== "new" ||
+          payload.reviewCount > 0 ||
+          payload.mistakeReview ||
+          payload.writeAttempts > 0 ||
+          payload.satAttempts > 0;
+        if (!isTouched && !lastSyncedSrsSigs.has(payload.wordKey)) continue;
+
+        const sig = JSON.stringify(payload);
+        if (lastSyncedSrsSigs.get(payload.wordKey) !== sig) {
+          const srsId = await safeDocId(payload.wordKey);
+          const ref = doc(db, "users", uid, "srs", srsId);
+          const snap = await getDoc(ref);
+          if (snap.exists()) {
+            const { userId: _u, wordKey: _wk, ...updateFields } = payload;
+            await updateDoc(ref, { ...updateFields, updatedAt: serverTimestamp() });
+          } else {
+            await setDoc(ref, { ...payload, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+          }
+          lastSyncedSrsSigs.set(payload.wordKey, sig);
+        }
+      }
+    }
+
+    setAuthStatus("Synced with VocabLab! cloud.");
   } catch (err) {
     setAuthStatus(`Cloud sync warning (${err?.code || err.message}). Saved locally.`, true);
+  } finally {
+    cloudSyncInFlight = false;
+    if (cloudSyncQueued && currentUser && !isSyncingFromCloud) {
+      cloudSyncQueued = false;
+      saveUserData(currentUser.uid);
+    }
   }
 }
 
 async function syncMorphemeCacheToCloud(deckId, cacheObj) {
   if (!currentUser || !deckId || !cacheObj) return;
   try {
-    await setDoc(doc(db, "users", currentUser.uid, "morphemeRoots", deckId), {
-      ...cacheObj,
-      updatedAt: new Date().toISOString()
-    }, { merge: true });
+    const uid = currentUser.uid;
+    const dId = await deckDocId(deckId);
+    const safeName = String(cacheObj.deckName || "Deck").trim().slice(0, 160) || "Deck";
+    const safeLang = normalizeLangForCloud(cacheObj.languageCode || "en");
+    const safeCount = Math.max(0, Math.min(10000, Math.floor(Number(cacheObj.wordCountSnapshot) || 0)));
+    const familiesPayload = (cacheObj.families || []).slice(0, 120).map((fam) => {
+      const rootDisplay = String(fam.root || fam.rootDisplay || "").trim();
+      return {
+        rootKey: String(fam.rootKey || normalizeRootKey(rootDisplay) || rootDisplay.toLowerCase()),
+        rootDisplay,
+        originLanguage: String(fam.origin || fam.originLanguage || ""),
+        originForm: String(fam.originForm || ""),
+        coreMeaning: String(fam.coreMeaning || ""),
+        thinkExamples: String(fam.thinkExamples || ""),
+        languageCode: safeLang,
+        words: (fam.words || []).slice(0, 12).map((w) => ({
+          word: String(w.word || ""),
+          meaning: String(w.definition || w.meaning || ""),
+          example: String(w.example || ""),
+          translation: String(w.translation || ""),
+          pos: String(w.pos || ""),
+          fromDeck: Boolean(w.isFromDeck ?? w.fromDeck),
+          literalMeaning: String(w.literal || w.literalMeaning || ""),
+          languageCode: safeLang,
+          parts: (w.morphemes || w.parts || []).slice(0, 6).map((p) => ({
+            part: String(p.part || ""),
+            type: String(p.type || "root"),
+            meaning: String(p.meaning || "")
+          }))
+        }))
+      };
+    });
+
+    const ref = doc(db, "users", uid, "morphemeRoots", dId);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        deckName: safeName,
+        languageCode: safeLang,
+        wordCountSnapshot: safeCount,
+        families: familiesPayload,
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await setDoc(ref, {
+        userId: uid,
+        deckName: safeName,
+        languageCode: safeLang,
+        wordCountSnapshot: safeCount,
+        families: familiesPayload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
   } catch (_) {}
 }
 
@@ -1496,9 +2031,9 @@ async function fetchCloudMorphemeCaches(uid) {
   try {
     const snap = await getDocs(collection(db, "users", uid, "morphemeRoots"));
     snap.forEach((d) => {
-      const data = d.data();
-      if (Array.isArray(data?.families) && data.families.length) {
-        state.morphemeDeckCaches[d.id] = data;
+      const mapped = mapCloudMorphemeCacheToLocal(d.id, d.data());
+      if (mapped.families.length) {
+        state.morphemeDeckCaches[d.id] = mapped;
       }
     });
     localStorage.setItem(MORPHEME_CACHE_KEY, JSON.stringify(state.morphemeDeckCaches));
@@ -1513,39 +2048,121 @@ onAuthStateChanged(auth, async (user) => {
   if (userEmailEl) userEmailEl.textContent = user?.email || "";
   if (!user) { stopSocialLoops(); renderFriendsUI(); renderNudgeBanner(); return; }
 
-  setAuthStatus("Syncing your account...");
-  const localFiles = [...state.files];
+  setAuthStatus("Syncing with VocabLab! cloud...");
+  const localFilesBefore = [...state.files];
   isSyncingFromCloud = true;
+  lastSyncedProfileSig = "";
+  lastSyncedDeckSigs.clear();
+  lastSyncedSrsSigs.clear();
+
   try {
-    const snap = await getDoc(doc(db, "users", user.uid));
-    const cloud = snap.exists() ? snap.data() : null;
-    if (cloud) {
-      state.files = Array.isArray(cloud.files) && cloud.files.length ? cloud.files : localFiles;
-      state.files.forEach((f) => { if (!f.lang) f.lang = "en"; (f.words || []).forEach(ensureSrs); });
-      if (Array.isArray(cloud.highlightedWords)) highlightedWords = cloud.highlightedWords.filter(Boolean);
-      if (cloud.settings) state.settings = { ...state.settings, ...cloud.settings };
-      if (cloud.streak) state.streak = { ...createEmptyStreak(), ...cloud.streak };
-      if (Array.isArray(cloud.savedRoots)) state.savedRoots = cloud.savedRoots;
-      if (cloud.dailySession?.date === getLocalDateStr(0)) {
-        state.dailySession = { ...createEmptyDailySession(getLocalDateStr(0)), ...cloud.dailySession };
-        state.writeResults = cloud.writeResults || {};
-        state.satResults = cloud.satResults || {};
+    const uid = user.uid;
+    const today = getLocalDateStr(0);
+
+    // 1. User profile & streak
+    const userSnap = await getDoc(doc(db, "users", uid));
+    const cloudProfile = userSnap.exists() ? userSnap.data() : null;
+    state.friendCode = await claimOrVerifyFriendCode(user, cloudProfile?.friendCode || state.friendCode || "");
+
+    if (cloudProfile) {
+      if (cloudProfile.targetLang) state.settings.targetLang = String(cloudProfile.targetLang);
+      if (Number.isFinite(Number(cloudProfile.dailyGoal))) {
+        state.settings.dailyLimit = Math.max(MIN_DAILY_WORDS, Math.min(250, Number(cloudProfile.dailyGoal)));
       }
-      state.friendCode = await ensureFriendCodeForUser(user, cloud.friendCode || "");
-    } else {
-      state.friendCode = await ensureFriendCodeForUser(user, "");
+      const cloudLast = sanitizeDateKey(cloudProfile.lastCompletedDate);
+      const localLast = sanitizeDateKey(state.streak.lastCompletedDate);
+      const mergedLast = [cloudLast, localLast].filter(Boolean).sort().pop() || null;
+      const mergedDates = [...new Set([
+        ...(Array.isArray(cloudProfile.completedDates) ? cloudProfile.completedDates : []),
+        ...(Array.isArray(state.streak.completedDates) ? state.streak.completedDates : []),
+        ...(mergedLast ? [mergedLast] : [])
+      ].map(sanitizeDateKey).filter(Boolean))].sort();
+      const firstCandidates = [
+        sanitizeDateKey(cloudProfile.firstUseDate),
+        sanitizeDateKey(state.streak.firstUseDate),
+        ...mergedDates
+      ].filter(Boolean).sort();
+      state.streak = {
+        currentStreak: Math.max(Number(cloudProfile.currentStreak) || 0, Number(state.streak.currentStreak) || 0),
+        longestStreak: Math.max(Number(cloudProfile.longestStreak) || 0, Number(state.streak.longestStreak) || 0),
+        lastCompletedDate: mergedLast,
+        firstUseDate: firstCandidates[0] || today,
+        completedDates: mergedDates
+      };
     }
-    await fetchCloudMorphemeCaches(user.uid);
+
+    // 2. Fetch SRS subcollection
+    const srsSnap = await getDocs(collection(db, "users", uid, "srs"));
+    const remoteSrsMap = {};
+    srsSnap.forEach((d) => {
+      const data = d.data();
+      const key = String(data?.wordKey || "").trim();
+      if (!key) return;
+      remoteSrsMap[key] = data;
+      const normSig = JSON.stringify({
+        userId: uid,
+        wordKey: key,
+        dueDate: sanitizeDateKey(data.dueDate),
+        lastStudiedDate: sanitizeDateKey(data.lastStudiedDate),
+        difficulty: ["new", "easy", "medium", "hard"].includes(data.difficulty) ? data.difficulty : "new",
+        reviewCount: Number(data.reviewCount) || 0,
+        mistakeOnDate: sanitizeDateKey(data.mistakeOnDate),
+        mistakeReview: Boolean(data.mistakeReview),
+        writeAttempts: Number(data.writeAttempts) || 0,
+        writeCorrect: Number(data.writeCorrect) || 0,
+        satAttempts: Number(data.satAttempts) || 0,
+        satCorrect: Number(data.satCorrect) || 0
+      });
+      lastSyncedSrsSigs.set(key, normSig);
+    });
+
+    // 3. Fetch Decks subcollection
+    const decksSnap = await getDocs(collection(db, "users", uid, "decks"));
+    const remoteDecks = [];
+    decksSnap.forEach((d) => {
+      const localDeck = mapCloudDeckToLocalFile(d.id, d.data(), remoteSrsMap);
+      remoteDecks.push(localDeck);
+      lastSyncedDeckSigs.set(d.id, JSON.stringify(mapDeckToCloudPayload(localDeck, uid)));
+    });
+
+    if (remoteDecks.length) {
+      state.files = remoteDecks;
+    } else if (localFilesBefore.length) {
+      // Keep local decks and push them up right after sync-down
+      state.files = localFilesBefore;
+      state.files.forEach((f) => { if (!f.lang) f.lang = "en"; (f.words || []).forEach(ensureSrs); });
+    }
+
+    // Rebuild cross-page highlight words list from highlight decks
+    const hlSet = new Set(highlightedWords.map((w) => w.toLowerCase()));
+    for (const f of state.files) {
+      if (f.isHighlightsDeck) {
+        for (const w of f.words || []) {
+          if (w.word && !hlSet.has(w.word.toLowerCase())) {
+            hlSet.add(w.word.toLowerCase());
+            highlightedWords.push(w.word);
+          }
+        }
+      }
+    }
+
+    // 4. Fetch Morpheme Root caches
+    await fetchCloudMorphemeCaches(uid);
+
     applyTheme(state.settings.themeMode);
     applyReaderMode(state.settings.readerMode);
     syncSettingsInputs();
     syncDailySession();
     renderAll();
     startSocialLoops();
-    setAuthStatus("Cloud data loaded.");
+    setAuthStatus("Synced with Android & Cloud!");
+  } catch (err) {
+    setAuthStatus(`Cloud load warning: ${err?.code || err.message}`, true);
   } finally {
     isSyncingFromCloud = false;
   }
+
+  // Push any profile/local deck updates cleanly
   saveUserData(user.uid);
 });
 
